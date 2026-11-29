@@ -232,16 +232,14 @@ async def music_map(request: MusicMapRequest, user: dict | None = Depends(get_op
 
     elapsed("4. MDS (시드만)")
 
-    # 4. 시드 UMAP 좌표 → 격자 스냅
-    # 시드 간 간격을 fill 수에 비례해 여유있게 확보
-    max_fills = max((len(fill_by_seed[sk]) for sk in seed_keys_found), default=0)
-    seed_spacing = max(3, int(np.ceil(np.sqrt(max_fills + 1))) + 1)
-    GRID_SIZE = seed_spacing * max(int(np.ceil(np.sqrt(n_seeds) * 2)), 2)
+    # 4. 시드 격자 배치 — seed spacing 3칸 고정, MDS 좌표 비례 배치
+    import heapq
+    SEED_SPACING = 3  # seed 간 최소 격자 간격
+    GRID_SIZE = max(20, int(np.ceil(np.sqrt(n_seeds))) * SEED_SPACING * 3)
 
-    occupied = {}   # (col, row) → track_key
-    final_cells = {}  # track_key → (col, row)
+    occupied = {}    # (col, row) → track_key
+    final_cells = {} # track_key → (col, row)
 
-    # 시드 배치 (UMAP 좌표 → 격자, 충돌 시 BFS)
     raw_seed_cells = {}
     for sk in seed_keys_found:
         ux, uy = seed_coords[sk]
@@ -279,46 +277,54 @@ async def music_map(request: MusicMapRequest, user: dict | None = Depends(get_op
 
     elapsed("5. 시드 격자 배치")
 
-    # 5. fill을 소속 시드 주변 BFS로 배치
-    # 시드와 유사도 높은 fill부터 배치 (가까운 셀 먼저 차지)
+    # 5. fill을 모든 seed에서 동시에 BFS 확장 (Voronoi 방식)
+    # 우선순위 큐: (거리, seed_key, cell)
+    # 각 셀은 가장 가까운 seed에 귀속 → 빈 공간 없이 조밀하게 채움
+    DIRS = [(0,1),(1,0),(0,-1),(-1,0),(1,1),(1,-1),(-1,1),(-1,-1)]
+
+    # fill 대기열: seed별로 배정할 fill 목록
+    fill_queue_by_seed = {sk: list(fill_by_seed[sk]) for sk in fill_iter_keys}
+    fill_assigned = {}  # track_key → 배정된 seed
+
+    # 전체 BFS 우선순위 큐 초기화 (거리, seed_key, col, row)
+    pq = []
+    bfs_cell_owner = {}  # (c, r) → seed_key (어느 seed 영역인지)
     for sk in fill_iter_keys:
         sc, sr = final_cells[sk]
-        fills = fill_by_seed[sk]
-
-        # DB에서 이미 유사도 순으로 반환됨
-        fills_sorted = fills
-
-        # BFS 큐: 시드 셀 인접부터 탐색
-        bfs_visited = set(occupied.keys())
-        bfs_queue = []
-        for dc, dr in [(0,1),(1,0),(0,-1),(-1,0),(1,1),(1,-1),(-1,1),(-1,-1)]:
+        for dc, dr in DIRS:
             nc, nr = sc + dc, sr + dr
-            if (nc, nr) not in bfs_visited:
-                bfs_queue.append((nc, nr))
-                bfs_visited.add((nc, nr))
+            if (nc, nr) not in occupied and (nc, nr) not in bfs_cell_owner:
+                dist = abs(dc) + abs(dr)
+                bfs_cell_owner[(nc, nr)] = sk
+                heapq.heappush(pq, (dist, sk, nc, nr))
 
-        for fill_row in fills_sorted:
+    while pq:
+        dist, sk, c, r = heapq.heappop(pq)
+        # 이미 점유된 셀이면 스킵
+        if (c, r) in occupied:
+            continue
+        # 이 seed의 fill 대기열에서 하나 꺼내기
+        pending = fill_queue_by_seed.get(sk, [])
+        if not pending:
+            # 이 seed fill 소진 → 셀만 확장(다음 seed fill이 쓸 수 있도록 큐 계속 유지)
+            pass
+        else:
+            fill_row = pending.pop(0)
             tk = fill_row["track_key"]
-            # BFS에서 빈 셀 찾기
-            while bfs_queue:
-                pos = bfs_queue.pop(0)
-                if pos not in occupied:
-                    occupied[pos] = tk
-                    final_cells[tk] = pos
-                    # 이 셀 인접 셀을 큐에 추가
-                    for dc, dr in [(0,1),(1,0),(0,-1),(-1,0),(1,1),(1,-1),(-1,1),(-1,-1)]:
-                        np_ = (pos[0] + dc, pos[1] + dr)
-                        if np_ not in bfs_visited:
-                            bfs_visited.add(np_)
-                            bfs_queue.append(np_)
-                    break
-            else:
-                # fallback
-                max_c = max(p[0] for p in occupied) + 1
-                occupied[(max_c, 0)] = tk
-                final_cells[tk] = (max_c, 0)
+            occupied[(c, r)] = tk
+            final_cells[tk] = (c, r)
+            fill_assigned[tk] = sk
+            fill_source_seed[tk] = sk
+            row_map[tk] = fill_row
 
-    elapsed("6. fill 시드 주변 배치")
+        # 인접 셀을 큐에 추가
+        for dc, dr in DIRS:
+            nc2, nr2 = c + dc, r + dr
+            if (nc2, nr2) not in occupied and (nc2, nr2) not in bfs_cell_owner:
+                bfs_cell_owner[(nc2, nr2)] = sk
+                heapq.heappush(pq, (dist + 1, sk, nc2, nr2))
+
+    elapsed("6. fill BFS Voronoi 배치")
 
     # 6. 빈 행·열 압축
     used_cols = sorted(set(c for c, r in final_cells.values()))
