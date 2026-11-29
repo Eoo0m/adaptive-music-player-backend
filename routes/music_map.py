@@ -290,13 +290,24 @@ async def music_map(request: MusicMapRequest, user: dict | None = Depends(get_op
     cell_set = set(all_cells)
 
     # 클러스터 중심 셀 (MDS 좌표 → 격자)
+    # MDS 좌표를 그대로 쓰면 k=2일 때 양 끝으로 벌어지므로, 중심 범위를 제한
     cluster_capacity = {ci: len(clusters[ci]) for ci in cluster_ids}
     cluster_center_cell: dict[int, tuple] = {}
     used_centers: set[tuple] = set()
+
+    # 클러스터 중심 간 최대 거리 = 격자 크기의 절반 (너무 멀어지지 않도록)
+    max_center_span_c = max(1, cols // 2)
+    max_center_span_r = max(1, rows // 2)
+    # 중심 범위: 격자 1/4 ~ 3/4 사이로 제한
+    center_range_c = (cols // 4, cols - 1 - cols // 4)
+    center_range_r = (rows // 4, rows - 1 - rows // 4)
+
     for ci in cluster_ids:
         ux, uy = cluster_coords_2d[ci]
-        gc = max(0, min(cols - 1, int(round(ux * (cols - 1)))))
-        gr = max(0, min(rows - 1, int(round(uy * (rows - 1)))))
+        gc = int(round(center_range_c[0] + ux * (center_range_c[1] - center_range_c[0])))
+        gr = int(round(center_range_r[0] + uy * (center_range_r[1] - center_range_r[0])))
+        gc = max(0, min(cols - 1, gc))
+        gr = max(0, min(rows - 1, gr))
         # 충돌 시 나선형 탐색
         if (gc, gr) not in used_centers:
             cluster_center_cell[ci] = (gc, gr)
