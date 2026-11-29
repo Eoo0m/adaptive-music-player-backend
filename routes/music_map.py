@@ -74,20 +74,20 @@ async def music_map(request: MusicMapRequest, user: dict | None = Depends(get_op
         if isinstance(global_raw, str): global_raw = json_module.loads(global_raw)
         global_vec = np.array(global_raw, dtype=np.float32)
 
-    # 찜곡 40개 초과 + interest profile 있으면 medoid track_keys를 seed로 교체
-    use_medoid_seed = len(request.track_keys) > 40 and has_profile
-    if use_medoid_seed:
+    # 찜곡 40개 초과 + interest profile 있으면 fill ANN만 medoid keys로 호출 (지도엔 찜곡 전부 표시)
+    use_medoid_ann = len(request.track_keys) > 40 and has_profile
+    if use_medoid_ann:
         medoid_keys_raw = cluster_row["track_keys"]
         if isinstance(medoid_keys_raw, str):
             medoid_keys_raw = json_module.loads(medoid_keys_raw)
-        actual_seed_keys = list(medoid_keys_raw) if medoid_keys_raw else request.track_keys[:40]
-        logger.info(f"music-map: medoid seed mode (favorites={len(request.track_keys)}, medoids={len(actual_seed_keys)})")
+        ann_seed_keys = list(medoid_keys_raw) if medoid_keys_raw else request.track_keys[:40]
+        logger.info(f"music-map: medoid ann mode (favorites={len(request.track_keys)}, ann_seeds={len(ann_seed_keys)})")
     else:
-        actual_seed_keys = request.track_keys
+        ann_seed_keys = None  # seed_keys_found 그대로 사용
 
     elapsed("1. interest profile 조회")
 
-    # 2. seed 트랙 조회
+    # 2. 찜곡 전체 조회 (MDS + 지도 표시용)
     seed_rows = await pool.fetch(
         f"""
         SELECT t.track_key::text, t.title::text, t.artist::text, t.album::text,
@@ -96,7 +96,7 @@ async def music_map(request: MusicMapRequest, user: dict | None = Depends(get_op
         JOIN {T} t ON t.track_key = te.track_key
         WHERE te.track_key = ANY($1::text[])
         """,
-        actual_seed_keys,
+        request.track_keys,
     )
 
     if not seed_rows:
@@ -113,12 +113,20 @@ async def music_map(request: MusicMapRequest, user: dict | None = Depends(get_op
     }
     row_map = {r["track_key"]: r for r in seed_rows}
 
-    # 3. seed별 fill ANN 후보 조회 (interest profile 있으면 더 많이 뽑아서 리랭킹)
+    # 3. fill ANN 후보 조회 — medoid ann 모드면 medoid keys 기준으로만 ANN 호출
     fill_per_seed = max(request.fill_per_seed, 5)
     ann_candidate_per_seed = fill_per_seed * 5 if has_profile else fill_per_seed
-    # medoid seed 모드 시 찜곡 전체도 fill 제외 목록에 포함
-    exclude_base = list(seed_set | set(request.track_keys))
-    seed_emb_strs = [str(seed_embs[k].tolist()) for k in seed_keys_found]
+    exclude_base = list(seed_set)  # 찜곡 전체가 seed_set이므로 fill에서 자동 제외
+
+    if use_medoid_ann:
+        # medoid keys 중 실제 seed에 있는 것만 ANN 대상
+        ann_keys = [k for k in ann_seed_keys if k in seed_embs]
+        if not ann_keys:
+            ann_keys = seed_keys_found[:7]
+    else:
+        ann_keys = seed_keys_found
+
+    seed_emb_strs = [str(seed_embs[k].tolist()) for k in ann_keys]
 
     fill_rows = await pool.fetch(
         f"""
@@ -144,7 +152,7 @@ async def music_map(request: MusicMapRequest, user: dict | None = Depends(get_op
             LIMIT $4
         ) t
         """,
-        seed_keys_found,
+        ann_keys,
         seed_emb_strs,
         exclude_base,
         ann_candidate_per_seed,
@@ -165,7 +173,9 @@ async def music_map(request: MusicMapRequest, user: dict | None = Depends(get_op
     fill_source_seed = {}
     fill_by_seed = defaultdict(list)
 
-    for sk in seed_keys_found:
+    # fill 배치는 ANN을 호출한 키 기준 (medoid ann 모드면 ann_keys, 아니면 seed_keys_found)
+    fill_iter_keys = ann_keys if use_medoid_ann else seed_keys_found
+    for sk in fill_iter_keys:
         cands = candidates_by_seed[sk]
         if not cands:
             continue
@@ -271,7 +281,7 @@ async def music_map(request: MusicMapRequest, user: dict | None = Depends(get_op
 
     # 5. fill을 소속 시드 주변 BFS로 배치
     # 시드와 유사도 높은 fill부터 배치 (가까운 셀 먼저 차지)
-    for sk in seed_keys_found:
+    for sk in fill_iter_keys:
         sc, sr = final_cells[sk]
         fills = fill_by_seed[sk]
 
