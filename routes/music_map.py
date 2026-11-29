@@ -50,8 +50,8 @@ async def music_map(request: MusicMapRequest, user: dict | None = Depends(get_op
     """
     if len(request.track_keys) < 1:
         raise HTTPException(status_code=400, detail="트랙을 1개 이상 입력해주세요")
-    if len(request.track_keys) > 40:
-        raise HTTPException(status_code=400, detail="트랙은 최대 40개까지 입력 가능합니다")
+    if len(request.track_keys) > 100:
+        raise HTTPException(status_code=400, detail="트랙은 최대 100개까지 입력 가능합니다")
 
     t0 = time.perf_counter()
     def elapsed(label: str):
@@ -59,7 +59,35 @@ async def music_map(request: MusicMapRequest, user: dict | None = Depends(get_op
 
     pool = await get_db_pool()
 
-    # 1. seed 트랙 조회
+    # 1. interest profile 조회 (seed 교체 여부 판단에 먼저 필요)
+    cluster_row = None
+    if user:
+        cluster_row = await pool.fetchrow(
+            "SELECT k, medoids, global_embedding, track_keys FROM user_interest_clusters WHERE user_id = $1::uuid",
+            user["user_id"]
+        )
+    has_profile = cluster_row is not None and cluster_row["global_embedding"] is not None
+    if has_profile:
+        medoids_raw = json_module.loads(cluster_row["medoids"]) if isinstance(cluster_row["medoids"], str) else cluster_row["medoids"]
+        medoids = np.array(medoids_raw, dtype=np.float32)
+        global_raw = cluster_row["global_embedding"]
+        if isinstance(global_raw, str): global_raw = json_module.loads(global_raw)
+        global_vec = np.array(global_raw, dtype=np.float32)
+
+    # 찜곡 40개 초과 + interest profile 있으면 medoid track_keys를 seed로 교체
+    use_medoid_seed = len(request.track_keys) > 40 and has_profile
+    if use_medoid_seed:
+        medoid_keys_raw = cluster_row["track_keys"]
+        if isinstance(medoid_keys_raw, str):
+            medoid_keys_raw = json_module.loads(medoid_keys_raw)
+        actual_seed_keys = list(medoid_keys_raw) if medoid_keys_raw else request.track_keys[:40]
+        logger.info(f"music-map: medoid seed mode (favorites={len(request.track_keys)}, medoids={len(actual_seed_keys)})")
+    else:
+        actual_seed_keys = request.track_keys
+
+    elapsed("1. interest profile 조회")
+
+    # 2. seed 트랙 조회
     seed_rows = await pool.fetch(
         f"""
         SELECT t.track_key::text, t.title::text, t.artist::text, t.album::text,
@@ -68,12 +96,12 @@ async def music_map(request: MusicMapRequest, user: dict | None = Depends(get_op
         JOIN {T} t ON t.track_key = te.track_key
         WHERE te.track_key = ANY($1::text[])
         """,
-        request.track_keys,
+        actual_seed_keys,
     )
 
     if not seed_rows:
         raise HTTPException(status_code=404, detail="트랙을 찾을 수 없습니다")
-    elapsed("1. seed 조회")
+    elapsed("2. seed 조회")
 
     seed_keys_found = [r["track_key"] for r in seed_rows]
     seed_set = set(seed_keys_found)
@@ -85,26 +113,11 @@ async def music_map(request: MusicMapRequest, user: dict | None = Depends(get_op
     }
     row_map = {r["track_key"]: r for r in seed_rows}
 
-    # 2. interest profile 조회 (없으면 None)
-    cluster_row = None
-    if user:
-        cluster_row = await pool.fetchrow(
-            "SELECT k, medoids, global_embedding FROM user_interest_clusters WHERE user_id = $1::uuid",
-            user["user_id"]
-        )
-    has_profile = cluster_row is not None and cluster_row["global_embedding"] is not None
-    if has_profile:
-        medoids_raw = json_module.loads(cluster_row["medoids"]) if isinstance(cluster_row["medoids"], str) else cluster_row["medoids"]
-        medoids = np.array(medoids_raw, dtype=np.float32)
-        global_raw = cluster_row["global_embedding"]
-        if isinstance(global_raw, str): global_raw = json_module.loads(global_raw)
-        global_vec = np.array(global_raw, dtype=np.float32)
-    elapsed("2. interest profile 조회")
-
     # 3. seed별 fill ANN 후보 조회 (interest profile 있으면 더 많이 뽑아서 리랭킹)
     fill_per_seed = max(request.fill_per_seed, 5)
     ann_candidate_per_seed = fill_per_seed * 5 if has_profile else fill_per_seed
-    exclude_base = list(seed_set)
+    # medoid seed 모드 시 찜곡 전체도 fill 제외 목록에 포함
+    exclude_base = list(seed_set | set(request.track_keys))
     seed_emb_strs = [str(seed_embs[k].tolist()) for k in seed_keys_found]
 
     fill_rows = await pool.fetch(
