@@ -196,254 +196,218 @@ async def music_map(request: MusicMapRequest, user: dict | None = Depends(get_op
     elapsed("3. fill 조회 + 리랭킹")
 
     seed_meta_map = {r["track_key"]: {"title": r["title"], "artist": r["artist"]} for r in seed_rows}
+    seed_set = fav_set
 
-    # 4. MDS — interest profile 있으면 medoid 임베딩 k개만, 없으면 찜곡 전체
+    # ── 헬퍼 ──────────────────────────────────────────────────────────────────
     from sklearn.manifold import MDS
+    from scipy.optimize import linear_sum_assignment
     import heapq
-    DIRS = [(0,1),(1,0),(0,-1),(-1,0),(1,1),(1,-1),(-1,1),(-1,-1)]
 
-    if has_profile:
-        # medoid 임베딩으로 클러스터 중심 좌표 결정
-        k = int(cluster_row["k"])
-        mds_embs = medoids  # shape (k, 64)
-        mds_keys = [f"__medoid_{i}__" for i in range(k)]
-    else:
-        mds_embs = np.array([all_embs[k] for k in fav_keys_found], dtype=np.float32)
-        mds_keys = fav_keys_found
-
-    n_mds = len(mds_keys)
-    if n_mds == 1:
-        mds_coords = {mds_keys[0]: (0.5, 0.5)}
-    else:
-        mds_n = mds_embs / (np.linalg.norm(mds_embs, axis=1, keepdims=True) + 1e-8)
-        cos_dist = np.clip(1.0 - mds_n @ mds_n.T, 0, 2).astype(np.float64)
-        mds = MDS(n_components=2, dissimilarity="precomputed", random_state=42, normalized_stress=False)
-        coords = mds.fit_transform(cos_dist)
+    def _run_mds(emb_arr: np.ndarray) -> np.ndarray:
+        """코사인 거리 MDS → [0,1] 정규화 2D 좌표"""
+        if len(emb_arr) == 1:
+            return np.array([[0.5, 0.5]])
+        n = emb_arr / (np.linalg.norm(emb_arr, axis=1, keepdims=True) + 1e-8)
+        dist = np.clip(1.0 - n @ n.T, 0, 2).astype(np.float64)
+        coords = MDS(n_components=2, dissimilarity="precomputed",
+                     random_state=42, normalized_stress=False).fit_transform(dist)
         for dim in range(2):
             lo, hi = coords[:, dim].min(), coords[:, dim].max()
             coords[:, dim] = (coords[:, dim] - lo) / (hi - lo + 1e-8)
-        mds_coords = {mds_keys[i]: tuple(coords[i]) for i in range(n_mds)}
+        return coords
 
-    elapsed("4. MDS")
+    # ── Step 4: 클러스터 구성 ─────────────────────────────────────────────────
+    # has_profile: medoid 임베딩으로 각 트랙 귀속 클러스터 결정
+    # no profile: 단일 클러스터
 
-    # 5. 격자 앵커 배치
-    # has_profile: medoid k개가 앵커 → 찜곡+fill이 가장 가까운 medoid 클러스터에 귀속
-    # no profile: 찜곡이 직접 MDS 좌표로 배치
+    all_track_keys = list(dict.fromkeys(
+        fav_keys_found + [
+            r["track_key"] for sk in ann_keys for r in fill_by_ann[sk]
+            if r["track_key"] not in fav_set and r["track_key"] in all_embs
+        ]
+    ))
+    N = len(all_track_keys)
 
-    # 앵커 간 간격 — 클러스터당 트랙 수에 비례
     if has_profile:
-        cluster_size = (len(fav_keys_found) + len(fill_source_seed)) // max(k, 1)
-        anchor_spacing = max(4, int(np.ceil(np.sqrt(cluster_size + 1))) + 2)
+        k = int(cluster_row["k"])
+        # medoid_vectors는 이제 클러스터당 최대 3개 (interest_profile 변경 반영)
+        # cluster_id: medoid index // MAX_KEYS_PER_CLUSTER
+        MAX_KEYS_PER_CLUSTER = 3
+        n_medoid_vecs = len(medoids)  # k * (1~3)개
+        # medoid_keys (track_keys)와 같은 순서로 클러스터 id 매핑
+        medoid_track_keys_raw = cluster_row["track_keys"]
+        if isinstance(medoid_track_keys_raw, str):
+            medoid_track_keys_raw = json_module.loads(medoid_track_keys_raw)
+        medoid_track_keys_list = list(medoid_track_keys_raw or [])
+        # 각 medoid vec의 클러스터 id = index // MAX_KEYS_PER_CLUSTER
+        medoid_vec_cluster = [i // MAX_KEYS_PER_CLUSTER for i in range(n_medoid_vecs)]
+        # 클러스터별 대표 medoid vec (첫 번째 = centroid에 가장 가까운 것)
+        cluster_rep_emb = {}  # cluster_id → np.ndarray (64d)
+        for ci in range(k):
+            idxs = [i for i, c in enumerate(medoid_vec_cluster) if c == ci]
+            if idxs:
+                cluster_rep_emb[ci] = medoids[idxs[0]]
+
+        # 각 트랙을 가장 가까운 medoid vec에 귀속 → 클러스터 id
+        medoid_norms = np.linalg.norm(medoids, axis=1) + 1e-8
+        track_cluster: dict[str, int] = {}
+        for tk in all_track_keys:
+            emb = all_embs[tk]
+            sims = medoids @ emb / (medoid_norms * (np.linalg.norm(emb) + 1e-8))
+            best_vec_idx = int(np.argmax(sims))
+            track_cluster[tk] = medoid_vec_cluster[best_vec_idx]
+
+        clusters: dict[int, list] = defaultdict(list)
+        for tk in all_track_keys:
+            clusters[track_cluster[tk]].append(tk)
+        cluster_ids = list(range(k))
+        # MDS용 클러스터 중심 임베딩: 클러스터별 첫 medoid vec
+        cluster_center_embs = np.array(
+            [cluster_rep_emb.get(ci, medoids[0]) for ci in cluster_ids],
+            dtype=np.float32
+        )
     else:
-        anchor_spacing = 2
+        k = 1
+        cluster_ids = [0]
+        clusters = {0: list(all_track_keys)}
+        track_cluster = {tk: 0 for tk in all_track_keys}
+        cluster_center_embs = np.array(
+            [all_embs[fav_keys_found[0]]] if fav_keys_found else [np.zeros(64, dtype=np.float32)],
+            dtype=np.float32
+        )
 
-    GRID_SIZE = max(20, n_mds * anchor_spacing * 2)
+    elapsed("4. 클러스터 구성")
 
-    occupied = {}
-    final_cells = {}
+    # ── Step 5: Medoid MDS → 클러스터 중심 2D 좌표 ───────────────────────────
+    cluster_coords_2d = _run_mds(cluster_center_embs)  # (k, 2)
+    elapsed("5. Medoid MDS")
 
-    # 앵커 배치
-    anchor_positions = {}
-    for mk in mds_keys:
-        ux, uy = mds_coords[mk]
-        c = int(round(ux * (GRID_SIZE - 1)))
-        r = int(round(uy * (GRID_SIZE - 1)))
-        # 충돌 시 BFS
-        if (c, r) not in occupied:
-            occupied[(c, r)] = mk
-            anchor_positions[mk] = (c, r)
+    # ── Step 6: 밀집 격자 + Capacity-constrained Voronoi ─────────────────────
+    # N개 트랙 → cols×rows 직사각형 (빈 셀 없음)
+    cols = int(np.ceil(np.sqrt(N)))
+    rows = int(np.ceil(N / cols))
+    all_cells = [(c, r) for r in range(rows) for c in range(cols)][:N]
+    cell_set = set(all_cells)
+
+    # 클러스터 중심 셀 (MDS 좌표 → 격자)
+    cluster_capacity = {ci: len(clusters[ci]) for ci in cluster_ids}
+    cluster_center_cell: dict[int, tuple] = {}
+    used_centers: set[tuple] = set()
+    for ci in cluster_ids:
+        ux, uy = cluster_coords_2d[ci]
+        gc = max(0, min(cols - 1, int(round(ux * (cols - 1)))))
+        gr = max(0, min(rows - 1, int(round(uy * (rows - 1)))))
+        # 충돌 시 나선형 탐색
+        if (gc, gr) not in used_centers:
+            cluster_center_cell[ci] = (gc, gr)
+            used_centers.add((gc, gr))
         else:
-            visited = {(c, r)}
-            queue = [(c, r)]
             found = None
-            while queue and not found:
-                next_q = []
-                for qc, qr in queue:
-                    for dc, dr in DIRS:
-                        nc, nr = qc + dc, qr + dr
-                        if (nc, nr) not in visited:
-                            visited.add((nc, nr))
-                            if (nc, nr) not in occupied:
-                                found = (nc, nr)
-                                break
-                            next_q.append((nc, nr))
+            for radius in range(1, max(cols, rows) * 2):
+                for dc in range(-radius, radius + 1):
+                    for dr in range(-radius, radius + 1):
+                        if abs(dc) != radius and abs(dr) != radius:
+                            continue
+                        nc, nr = gc + dc, gr + dr
+                        if 0 <= nc < cols and 0 <= nr < rows and (nc, nr) not in used_centers:
+                            found = (nc, nr)
+                            break
                     if found:
                         break
-                queue = next_q
-            pos = found or (max(p[0] for p in occupied) + 1, 0)
-            occupied[pos] = mk
-            anchor_positions[mk] = pos
-
-    elapsed("5. 앵커 격자 배치")
-
-    # 6. 찜곡 + fill → 앵커 Voronoi BFS로 조밀하게 배치
-    # has_profile: 찜곡은 가장 가까운 medoid에 귀속
-    # no profile: 찜곡이 앵커 자체 → final_cells에 직접 기록
-
-    if has_profile:
-        # 각 찜곡을 가장 가까운 medoid에 귀속
-        fav_by_cluster = defaultdict(list)
-        for fk in fav_keys_found:
-            emb = all_embs[fk]
-            sims = medoids @ emb / (np.linalg.norm(medoids, axis=1) * np.linalg.norm(emb) + 1e-8)
-            best_cluster = int(np.argmax(sims))
-            fav_by_cluster[mds_keys[best_cluster]].append(fk)
-
-        # fill도 ann_key → medoid index 매핑
-        fill_by_cluster = defaultdict(list)
-        for sk in ann_keys:
-            # ann_key가 찜곡이므로 그 찜곡의 클러스터를 찾음
-            if sk in all_embs:
-                emb = all_embs[sk]
-                sims = medoids @ emb / (np.linalg.norm(medoids, axis=1) * np.linalg.norm(emb) + 1e-8)
-                best_cluster = mds_keys[int(np.argmax(sims))]
-            else:
-                best_cluster = mds_keys[0]
-            for r in fill_by_ann[sk]:
-                fill_by_cluster[best_cluster].append(r)
-
-        # 클러스터별 배정 대기열: [찜곡 track_key들, fill row들]
-        cluster_fav_queue = {mk: list(fav_by_cluster[mk]) for mk in mds_keys}
-        cluster_fill_queue = {mk: list(fill_by_cluster[mk]) for mk in mds_keys}
-
-        pq = []
-        bfs_cell_owner = {}
-        for mk in mds_keys:
-            ac, ar = anchor_positions[mk]
-            for dc, dr in DIRS:
-                nc, nr = ac + dc, ar + dr
-                if (nc, nr) not in occupied and (nc, nr) not in bfs_cell_owner:
-                    bfs_cell_owner[(nc, nr)] = mk
-                    heapq.heappush(pq, (1, mk, nc, nr))
-
-        while pq:
-            dist, mk, c, r = heapq.heappop(pq)
-            if (c, r) in occupied:
-                continue
-            # 찜곡 먼저, 없으면 fill
-            fq = cluster_fav_queue.get(mk, [])
-            fillq = cluster_fill_queue.get(mk, [])
-            if fq:
-                tk = fq.pop(0)
-                occupied[(c, r)] = tk
-                final_cells[tk] = (c, r)
-            elif fillq:
-                fill_r = fillq.pop(0)
-                tk = fill_r["track_key"]
-                occupied[(c, r)] = tk
-                final_cells[tk] = (c, r)
-            else:
-                pass  # 셀 확장만
-
-            for dc, dr in DIRS:
-                nc2, nr2 = c + dc, r + dr
-                if (nc2, nr2) not in occupied and (nc2, nr2) not in bfs_cell_owner:
-                    bfs_cell_owner[(nc2, nr2)] = mk
-                    heapq.heappush(pq, (dist + 1, mk, nc2, nr2))
-
-        # final_cells에 없는 찜곡 fallback (클러스터 없는 경우)
-        for fk in fav_keys_found:
-            if fk not in final_cells:
-                max_c = max((p[0] for p in occupied), default=0) + 1
-                occupied[(max_c, 0)] = fk
-                final_cells[fk] = (max_c, 0)
-
-        seed_set = fav_set  # is_seed 판단용
-
-    else:
-        # no profile: 찜곡 = 앵커, final_cells에 직접 기록
-        for mk in mds_keys:
-            final_cells[mk] = anchor_positions[mk]
-
-        seed_set = fav_set
-
-        # fill BFS — 찜곡 주변 Voronoi
-        fill_queue_by_fav = {fk: list(fill_by_ann.get(fk, [])) for fk in fav_keys_found}
-        pq = []
-        bfs_cell_owner = {}
-        for fk in fav_keys_found:
-            fc, fr = final_cells[fk]
-            for dc, dr in DIRS:
-                nc, nr = fc + dc, fr + dr
-                if (nc, nr) not in occupied and (nc, nr) not in bfs_cell_owner:
-                    bfs_cell_owner[(nc, nr)] = fk
-                    heapq.heappush(pq, (1, fk, nc, nr))
-
-        while pq:
-            dist, fk, c, r = heapq.heappop(pq)
-            if (c, r) in occupied:
-                continue
-            fillq = fill_queue_by_fav.get(fk, [])
-            if fillq:
-                fill_r = fillq.pop(0)
-                tk = fill_r["track_key"]
-                occupied[(c, r)] = tk
-                final_cells[tk] = (c, r)
-            for dc, dr in DIRS:
-                nc2, nr2 = c + dc, r + dr
-                if (nc2, nr2) not in occupied and (nc2, nr2) not in bfs_cell_owner:
-                    bfs_cell_owner[(nc2, nr2)] = fk
-                    heapq.heappush(pq, (dist + 1, fk, nc2, nr2))
-
-    elapsed("6. Voronoi BFS 배치")
-
-    # 6. 빈 행·열 압축
-    used_cols = sorted(set(c for c, r in final_cells.values()))
-    used_rows = sorted(set(r for c, r in final_cells.values()))
-    col_remap = {c: i for i, c in enumerate(used_cols)}
-    row_remap = {r: i for i, r in enumerate(used_rows)}
-    for tk in final_cells:
-        c, r = final_cells[tk]
-        final_cells[tk] = (col_remap[c], row_remap[r])
-
-    elapsed("7. 빈 행·열 압축")
-
-    # 7. 중심으로 당기기
-    for iteration in range(30):
-        moved = False
-        occupied_set = set(final_cells.values())
-        all_pos = list(final_cells.values())
-        cx = sum(p[0] for p in all_pos) / len(all_pos)
-        cy = sum(p[1] for p in all_pos) / len(all_pos)
-
-        order = sorted(final_cells.keys(), key=lambda tk: -(
-            (final_cells[tk][0] - cx) ** 2 + (final_cells[tk][1] - cy) ** 2
-        ))
-
-        for tk in order:
-            c, r = final_cells[tk]
-            dc = cx - c
-            dr = cy - r
-            if (dc ** 2 + dr ** 2) ** 0.5 < 0.5:
-                continue
-
-            steps = []
-            if abs(dc) >= abs(dr):
-                steps.append((int(round(dc / abs(dc))), 0))
-                if abs(dr) > 0.3:
-                    steps.append((0, int(round(dr / abs(dr)))))
-            else:
-                steps.append((0, int(round(dr / abs(dr)))))
-                if abs(dc) > 0.3:
-                    steps.append((int(round(dc / abs(dc))), 0))
-
-            for sc, sr in steps:
-                nc, nr = c + sc, r + sr
-                if (nc, nr) not in occupied_set:
-                    occupied_set.discard((c, r))
-                    occupied_set.add((nc, nr))
-                    final_cells[tk] = (nc, nr)
-                    moved = True
+                if found:
                     break
+            cluster_center_cell[ci] = found or (gc, gr)
+            used_centers.add(cluster_center_cell[ci])
 
-        if not moved:
-            logger.info(f"  중심 압축 수렴: {iteration + 1}회")
-            break
+    # Capacity-constrained Voronoi BFS
+    # 각 클러스터가 capacity만큼 셀 확보, 클러스터 영역은 연결됨(BFS 특성)
+    cluster_cells: dict[int, list[tuple]] = {ci: [] for ci in cluster_ids}
+    cell_owner: dict[tuple, int] = {}
+    remaining = {ci: cluster_capacity[ci] for ci in cluster_ids}
 
-    elapsed("8. 중심으로 당기기")
+    pq: list = []
+    in_pq: set[tuple] = set()
+    DIRS4 = [(0, 1), (1, 0), (0, -1), (-1, 0)]
+    for ci in cluster_ids:
+        cc = cluster_center_cell[ci]
+        if cc in cell_set:
+            heapq.heappush(pq, (0, ci, cc[0], cc[1]))
+            in_pq.add(cc)
 
-    # 8. 결과 구성 (final_cells에 있는 트랙만, medoid 앵커 제외)
-    all_keys = [tk for tk in final_cells if not tk.startswith("__medoid_")]
+    while pq:
+        dist, ci, c, r = heapq.heappop(pq)
+        if (c, r) in cell_owner or (c, r) not in cell_set or remaining[ci] <= 0:
+            continue
+        cell_owner[(c, r)] = ci
+        cluster_cells[ci].append((c, r))
+        remaining[ci] -= 1
+        for dc, dr in DIRS4:
+            nc, nr = c + dc, r + dr
+            if (nc, nr) in cell_set and (nc, nr) not in cell_owner and (nc, nr) not in in_pq:
+                in_pq.add((nc, nr))
+                heapq.heappush(pq, (dist + 1, ci, nc, nr))
+
+    # 미배정 셀 → 가장 가까운 클러스터 중심에 귀속
+    for cell in all_cells:
+        if cell not in cell_owner:
+            best_ci = min(cluster_ids, key=lambda ci: (
+                abs(cell[0] - cluster_center_cell[ci][0]) + abs(cell[1] - cluster_center_cell[ci][1])
+            ))
+            cell_owner[cell] = best_ci
+            cluster_cells[best_ci].append(cell)
+
+    elapsed("6. Capacity-constrained Voronoi")
+
+    # ── Step 7: 클러스터 내부 MDS + Hungarian 매칭 ────────────────────────────
+    final_cells: dict[str, tuple] = {}
+
+    for ci in cluster_ids:
+        tks = clusters[ci]
+        cells = cluster_cells[ci]
+        if not tks:
+            continue
+        if not cells:
+            # fallback: 격자 끝에 붙이기
+            for i, tk in enumerate(tks):
+                final_cells[tk] = (cols + i, 0)
+            continue
+        if len(tks) == 1:
+            final_cells[tks[0]] = cells[0]
+            continue
+
+        # 클러스터 내부 MDS (트랙 임베딩 기반)
+        emb_arr = np.array([all_embs[tk] for tk in tks], dtype=np.float32)
+        internal_coords = _run_mds(emb_arr)  # (n_t, 2)
+
+        # 셀 좌표 정규화
+        cell_arr = np.array(cells, dtype=np.float64)
+        for dim in range(2):
+            lo, hi = cell_arr[:, dim].min(), cell_arr[:, dim].max()
+            cell_arr[:, dim] = (cell_arr[:, dim] - lo) / (hi - lo + 1e-8)
+
+        n_t, n_c = len(tks), len(cells)
+        # Hungarian: 비용 = MDS 좌표 ↔ 셀 좌표 유클리드 거리
+        cost = np.linalg.norm(
+            internal_coords[:, np.newaxis, :] - cell_arr[np.newaxis, :, :], axis=2
+        )  # (n_t, n_c)
+        row_ind, col_ind = linear_sum_assignment(cost)
+        for ti, ci2 in zip(row_ind, col_ind):
+            final_cells[tks[ti]] = cells[ci2]
+
+        # Hungarian은 min(n_t, n_c)개만 매칭 → 남은 트랙 fallback
+        matched = set(row_ind)
+        extra_cells = [cells[j] for j in range(n_c) if j not in set(col_ind)]
+        for i, tk in enumerate(tks):
+            if i not in matched:
+                if extra_cells:
+                    final_cells[tk] = extra_cells.pop(0)
+                else:
+                    final_cells[tk] = (cols + len(final_cells), 0)
+
+    elapsed("7. 클러스터 내부 MDS + Hungarian")
+
+    # ── 결과 구성 ──────────────────────────────────────────────────────────────
+    all_keys = list(final_cells.keys())
     tracks = []
     for tk in all_keys:
         row = row_map.get(tk)
@@ -474,10 +438,10 @@ async def music_map(request: MusicMapRequest, user: dict | None = Depends(get_op
             "y": float(grow),
         })
 
-    elapsed("9. 결과 구성")
+    elapsed("8. 결과 구성")
     n_fav = len(fav_keys_found)
     logger.info(
-        f"music-map: {n_fav} favs, {len(fill_source_seed)} fills → total={len(tracks)}"
+        f"music-map: {n_fav} favs, {len(fill_source_seed)} fills, {k} clusters → total={len(tracks)}"
     )
 
     return {

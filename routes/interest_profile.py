@@ -27,6 +27,7 @@ router = APIRouter()
 MIN_TRACKS_FOR_CLUSTERING = 6   # 5개 이하면 스킵
 MAX_FAVORITES = 50
 ALPHA = 2.0                     # Ward 거리 임계값: 이 거리 이상이면 별도 클러스터
+MAX_KEYS_PER_CLUSTER = 3        # 클러스터당 최대 대표곡 수
 
 
 def _global_pooling(embeddings: np.ndarray) -> list:
@@ -66,7 +67,7 @@ def _compute_clusters(embeddings: np.ndarray, track_keys: list[str]):
         indices = np.where(labels == c)[0]
         cluster_embs = embeddings[indices]
 
-        # Medoid: 클러스터 내 평균에 cosine similarity 가장 가까운 실제 벡터
+        # centroid 기준 cosine similarity 내림차순 정렬
         centroid = cluster_embs.mean(axis=0)
         norm = np.linalg.norm(centroid)
         if norm > 0:
@@ -74,10 +75,14 @@ def _compute_clusters(embeddings: np.ndarray, track_keys: list[str]):
         norms = np.linalg.norm(cluster_embs, axis=1, keepdims=True)
         norms = np.where(norms == 0, 1e-8, norms)
         sims = (cluster_embs / norms) @ centroid
-        medoid_idx = int(np.argmax(sims))
 
-        medoid_vectors.append(cluster_embs[medoid_idx].tolist())
-        medoid_keys.append(track_keys[indices[medoid_idx]])
+        # 클러스터 크기에 따라 대표곡 수 결정 (최대 MAX_KEYS_PER_CLUSTER)
+        n_pick = min(MAX_KEYS_PER_CLUSTER, len(indices))
+        top_idxs = np.argsort(-sims)[:n_pick]
+
+        for idx in top_idxs:
+            medoid_vectors.append(cluster_embs[idx].tolist())
+            medoid_keys.append(track_keys[indices[idx]])
 
     return k, medoid_vectors, medoid_keys, global_vec
 
