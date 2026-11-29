@@ -408,6 +408,9 @@ async def music_map(request: MusicMapRequest, user: dict | None = Depends(get_op
 
     # ── 결과 구성 ──────────────────────────────────────────────────────────────
     all_keys = list(final_cells.keys())
+    # 0-based 정규화
+    min_gcol = min(c for c, r in final_cells.values()) if final_cells else 0
+    min_grow = min(r for c, r in final_cells.values()) if final_cells else 0
     tracks = []
     for tk in all_keys:
         row = row_map.get(tk)
@@ -417,6 +420,8 @@ async def music_map(request: MusicMapRequest, user: dict | None = Depends(get_op
         source_key = fill_source_seed.get(tk)
         source_meta = seed_meta_map.get(source_key) if source_key else None
         gcol, grow = final_cells.get(tk, (0, 0))
+        gcol -= min_gcol
+        grow -= min_grow
 
         tracks.append({
             "track_key": tk,
