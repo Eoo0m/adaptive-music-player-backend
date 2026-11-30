@@ -20,6 +20,7 @@ from pydantic import BaseModel
 from typing import List, Optional
 from scipy.cluster.hierarchy import fcluster, linkage
 
+from config import TV_SIMGCL
 from database import get_db_pool
 from models import playlist_clip_model, device
 from telemetry import elapsed_ms, get_request_id, now_ms
@@ -149,7 +150,7 @@ async def query_suggest(request: QuerySuggestRequest):
 
         if medoid_embs is None:
             rows = await pool.fetch(
-                "SELECT track_key, embedding::text FROM track_vectors_simgcl WHERE track_key = ANY($1)",
+                f"SELECT track_key, embedding::text FROM {TV_SIMGCL} WHERE track_key = ANY($1)",
                 request.track_keys,
             )
             if not rows:
