@@ -23,6 +23,9 @@ T          = _tbl("tracks")               # tracks / tracks_261128
 TV_SIMGCL  = _tbl("track_vectors_simgcl") # track_vectors_simgcl / track_vectors_simgcl_261128
 TV_CLIP    = _tbl("track_vectors_clip")   # track_vectors_clip / track_vectors_clip_261128
 
+# CLIP IVFFlat 검색 probes (lists=280 기준: 10 → recall@10 ≈ 0.92, 20 → ≈ 0.96)
+CLIP_IVF_PROBES = int(os.environ.get("CLIP_IVF_PROBES", "10"))
+
 # suffix 미적용 테이블 (유저 데이터 / 캐시 — 항상 고정)
 KEYWORD_EMBEDDINGS    = "keyword_embeddings"
 QUERY_MOOD_CACHE      = "query_mood_cache"

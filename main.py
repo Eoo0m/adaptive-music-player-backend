@@ -40,7 +40,7 @@ APP_VERSION = datetime.now().strftime("%Y%m%d_%H%M%S")
 logger.info(f"🚀 Starting Adaptive Music Player Backend - Version: {APP_VERSION}")
 
 # 내부 모듈 import (load_dotenv 이후)
-from database import get_db_pool
+from database import get_db_pool, fetch_clip_ann
 from config import T, TV_CLIP
 import database
 from utils import openai_client
@@ -83,12 +83,12 @@ async def keep_alive_ping():
             # DB 벡터 검색 ping (raw SQL)
             ping_vec = np.random.randn(512).astype(np.float32)
             ping_vec = ping_vec / np.linalg.norm(ping_vec)
-            await pool.fetch(
+            await fetch_clip_ann(pool,
                 f"""
                 SELECT t.track_key, t.title, t.artist
                 FROM {TV_CLIP} v
                 JOIN {T} t ON v.track_key = t.track_key
-                ORDER BY v.projected_embedding <=> $1::vector
+                ORDER BY v.projected_embedding::halfvec(512) <=> $1::halfvec(512)
                 LIMIT 10
                 """,
                 str(ping_vec.tolist())
@@ -144,13 +144,13 @@ async def startup_event():
         for i in range(5):
             warmup_vec = np.random.randn(512).astype(np.float32)
             warmup_vec = warmup_vec / np.linalg.norm(warmup_vec)
-            await pool.fetch(
+            await fetch_clip_ann(pool,
                 f"""
                 SELECT t.track_key, t.title, t.artist, t.album, t.playlist_count, t.cover_image_url,
                        (1 - (v.projected_embedding <=> $1::vector))::float AS similarity
                 FROM {TV_CLIP} v
                 JOIN {T} t ON v.track_key = t.track_key
-                ORDER BY v.projected_embedding <=> $1::vector
+                ORDER BY v.projected_embedding::halfvec(512) <=> $1::halfvec(512)
                 LIMIT 10
                 """,
                 str(warmup_vec.tolist())

@@ -8,7 +8,7 @@ from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel
 from typing import Optional, List
 
-from database import get_db_pool
+from database import get_db_pool, fetch_clip_ann
 from config import T, TV_SIMGCL, TV_CLIP
 from models import playlist_clip_model, device
 from utils import get_openai_embedding_with_retry, mmr_rerank
@@ -60,7 +60,7 @@ async def fetch_keyword_candidates(keyword: str, limit: int = 100):
         projected_embedding_np = projected_query.cpu().numpy()[0]
 
     pool = await get_db_pool()
-    rows = await pool.fetch(
+    rows = await fetch_clip_ann(pool,
         f"""
         SELECT
             t.track_key::text,
@@ -73,7 +73,7 @@ async def fetch_keyword_candidates(keyword: str, limit: int = 100):
             v.projected_embedding::text
         FROM {TV_CLIP} v
         JOIN {T} t ON v.track_key = t.track_key
-        ORDER BY v.projected_embedding <=> $1::vector
+        ORDER BY v.projected_embedding::halfvec(512) <=> $1::halfvec(512)
         LIMIT $2
         """,
         str(projected_embedding_np.tolist()),

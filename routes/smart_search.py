@@ -22,7 +22,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 from typing import Optional
 
-from database import get_db_pool
+from database import get_db_pool, fetch_clip_ann
 from config import T, TV_CLIP
 from models import playlist_clip_model, intent_classifier, INTENT_THRESHOLD, device
 from utils import get_openai_embedding_with_retry, mmr_rerank
@@ -79,7 +79,7 @@ class SmartSearchRequest(BaseModel):
 async def _mood_search(projected_embedding_np: np.ndarray, candidates: int, top_k: int, mmr_lambda: float):
     """CLIP projected_embedding 기반 무드 검색 + MMR"""
     pool = await get_db_pool()
-    rows = await pool.fetch(
+    rows = await fetch_clip_ann(pool,
         f"""
         SELECT
             te.track_key::text,
@@ -93,7 +93,7 @@ async def _mood_search(projected_embedding_np: np.ndarray, candidates: int, top_
             te.projected_embedding::text
         FROM {TV_CLIP} te
         JOIN {T} t ON te.track_key = t.track_key
-        ORDER BY te.projected_embedding <=> $1::vector
+        ORDER BY te.projected_embedding::halfvec(512) <=> $1::halfvec(512)
         LIMIT $2
         """,
         str(projected_embedding_np.tolist()),

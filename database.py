@@ -24,3 +24,12 @@ async def get_db_pool():
         )
         logger.info("✅ asyncpg connection pool created")
     return db_pool
+
+
+async def fetch_clip_ann(pool, sql: str, *args):
+    """CLIP IVFFlat 인덱스 ANN 쿼리 — ivfflat.probes를 트랜잭션 단위로 설정 후 실행"""
+    from config import CLIP_IVF_PROBES
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute(f"SET LOCAL ivfflat.probes = {int(CLIP_IVF_PROBES)}")
+            return await conn.fetch(sql, *args)
