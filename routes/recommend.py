@@ -33,7 +33,8 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 TEMPERATURE = 0.2
-CANDIDATE_LIMIT = 100
+CANDIDATE_LIMIT = 200        # ANN 후보 수 (최소). 요청 수의 2배까지 늘림
+MAX_CANDIDATE_LIMIT = 400
 DA_WEIGHT = 0.8
 GLOBAL_WEIGHT = 0.2
 
@@ -126,7 +127,12 @@ async def recommend(request: RecommendRequest, user: dict = Depends(get_optional
     # 2. ANN 후보 선정 (SimGCL, cosine)
     t_ann = now_ms()
     exclude_keys = list(excluded | {request.track_key})
-    rows = await pool.fetch(
+    n_candidates = min(MAX_CANDIDATE_LIMIT, max(CANDIDATE_LIMIT, target * 2))
+    # HNSW는 hnsw.ef_search(기본 40)개까지만 반환 → 후보 수만큼 올려야 LIMIT이 실제로 채워짐
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute(f"SET LOCAL hnsw.ef_search = {int(n_candidates)}")
+            rows = await conn.fetch(
         f"""
         SELECT
             te.track_key::text,
@@ -145,8 +151,8 @@ async def recommend(request: RecommendRequest, user: dict = Depends(get_optional
         ORDER BY te.embedding <=> $1::vector
         LIMIT $3
         """,
-        seed_vec_str, exclude_keys, CANDIDATE_LIMIT
-    )
+                seed_vec_str, exclude_keys, n_candidates,
+            )
     logger.info(f"[{rid}] ANN={elapsed_ms(t_ann):.1f}ms candidates={len(rows)}")
 
     if not rows:

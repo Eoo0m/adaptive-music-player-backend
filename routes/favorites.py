@@ -4,6 +4,7 @@ import numpy as np
 from fastapi import APIRouter, HTTPException, Depends, BackgroundTasks
 from pydantic import BaseModel
 from scipy.cluster.hierarchy import linkage, fcluster
+from sklearn.metrics import silhouette_score
 
 from database import get_db_pool
 from config import T, TV_SIMGCL
@@ -85,6 +86,50 @@ async def add_favorite(
         raise HTTPException(status_code=500, detail="Failed to add favorite")
 
 
+CLUSTER_MIN_SIZE = 4   # 이보다 작은 그룹의 곡은 가장 가까운 그룹으로 개별 재배정
+CLUSTER_MAX_K = 10     # 최대 그룹 수
+
+
+def _cluster_favorites(embs: np.ndarray) -> list[list[int]]:
+    """
+    찜 곡 그룹핑.
+    1) L2 정규화 (코사인 기하) — SimGCL 임베딩은 norm이 1~8로 제각각이라 그대로 쓰면 왜곡됨
+    2) Ward linkage 후 k ∈ [2, CLUSTER_MAX_K]를 silhouette(cosine)로 선택
+       — 고정 거리 임계값은 임베딩 스케일/곡 수에 따라 결과가 크게 달라져서 사용하지 않음
+    3) CLUSTER_MIN_SIZE 미만 그룹의 곡은 곡 단위로 가장 가까운 큰 그룹 centroid에 재배정
+       — 작은 그룹을 통째로 합치면 한 그룹에 잔여 곡이 몰림
+    """
+    n = len(embs)
+    X = embs / np.maximum(np.linalg.norm(embs, axis=1, keepdims=True), 1e-8)
+    if n < 2 * CLUSTER_MIN_SIZE:
+        return [list(range(n))]
+
+    Z = linkage(X, method="ward", metric="euclidean")
+    best = None
+    for k in range(2, min(CLUSTER_MAX_K, n // CLUSTER_MIN_SIZE) + 1):
+        labels = fcluster(Z, k, criterion="maxclust")
+        if len(np.unique(labels)) < 2:
+            continue
+        score = silhouette_score(X, labels, metric="cosine")
+        if best is None or score > best[0]:
+            best = (score, labels)
+    if best is None:
+        return [list(range(n))]
+    labels = best[1].copy()
+
+    while True:
+        ids, counts = np.unique(labels, return_counts=True)
+        small, big = ids[counts < CLUSTER_MIN_SIZE], ids[counts >= CLUSTER_MIN_SIZE]
+        if len(small) == 0 or len(big) == 0:
+            break
+        C = np.stack([X[labels == b].mean(axis=0) for b in big])
+        C /= np.maximum(np.linalg.norm(C, axis=1, keepdims=True), 1e-8)
+        for i in np.where(np.isin(labels, small))[0]:
+            labels[i] = big[int(np.argmax(C @ X[i]))]
+
+    return [list(np.where(labels == l)[0]) for l in np.unique(labels)]
+
+
 @router.get("/clustered")
 async def get_favorites_clustered(user: dict = Depends(get_current_user)):
     """찜 목록을 Ward 클러스터링으로 그룹핑해서 반환"""
@@ -133,44 +178,12 @@ async def get_favorites_clustered(user: dict = Depends(get_current_user)):
         for r in valid_rows
     ], dtype=np.float32)
 
-    Z = linkage(embs, method="ward", metric="euclidean")
-    labels = fcluster(Z, 1.5, criterion="distance")
+    groups = _cluster_favorites(embs)
 
-    # label → (track 목록, centroid 임베딩) 매핑
-    cluster_tracks = {}
-    cluster_embs = {}
-    for i, lbl in enumerate(labels):
-        lbl = int(lbl)
-        cluster_tracks.setdefault(lbl, []).append((i, row_to_track(valid_rows[i])))
-        cluster_embs.setdefault(lbl, []).append(embs[i])
-
-    # 각 클러스터의 centroid 계산
-    centroids = {lbl: np.mean(np.stack(e), axis=0) for lbl, e in cluster_embs.items()}
-
-    # 작은 클러스터(1~3곡)를 가장 가까운 큰 클러스터에 병합
-    MIN_SIZE = 4
-    large_ids = {lbl for lbl, t in cluster_tracks.items() if len(t) >= MIN_SIZE}
-    small_ids = {lbl for lbl, t in cluster_tracks.items() if len(t) < MIN_SIZE}
-
-    # 큰 클러스터가 없으면 그냥 모두 반환 (전체 곡 수가 적은 경우)
-    if large_ids:
-        large_centroids = np.stack([centroids[lbl] for lbl in sorted(large_ids)])
-        large_ids_sorted = sorted(large_ids)
-
-        for small_lbl in small_ids:
-            c = centroids[small_lbl]
-            # cosine similarity로 가장 가까운 큰 클러스터 찾기
-            c_norm = c / (np.linalg.norm(c) + 1e-8)
-            lc_norms = large_centroids / (np.linalg.norm(large_centroids, axis=1, keepdims=True) + 1e-8)
-            sims = lc_norms @ c_norm
-            nearest = large_ids_sorted[int(np.argmax(sims))]
-            cluster_tracks[nearest].extend(cluster_tracks[small_lbl])
-            del cluster_tracks[small_lbl]
-
-    # 결과 조립 (cluster_id 재번호 부여)
+    # 결과 조립 (큰 그룹부터 cluster_id 부여)
     final_clusters = {}
-    for new_id, (lbl, items) in enumerate(sorted(cluster_tracks.items()), start=1):
-        final_clusters[new_id] = [t for _, t in items]
+    for new_id, idxs in enumerate(sorted(groups, key=len, reverse=True), start=1):
+        final_clusters[new_id] = [row_to_track(valid_rows[i]) for i in idxs]
 
     # 임베딩 없는 곡은 마지막 클러스터에 추가
     if no_emb_rows:
