@@ -30,7 +30,9 @@ from telemetry import elapsed_ms, get_request_id, now_ms
 
 
 async def search_tracks_by_title_raw(query_text: str, match_count: int = 10):
-    """제목 기반 트랙 검색 (raw SQL)"""
+    """제목 기반 트랙 검색 (raw SQL)
+    인덱스: idx_tracks_261128_title_trgm(GIN trigram), *_title_btree / *_artist_btree(text_pattern_ops)
+    — btree text_pattern_ops는 ILIKE를 못 타므로 lower(...) LIKE lower($1) || '%' 형태 유지"""
     rid = get_request_id()
     t0 = now_ms()
     pool = await get_db_pool()
@@ -49,18 +51,40 @@ async def search_tracks_by_title_raw(query_text: str, match_count: int = 10):
             similarity(lower(title || ' ' || artist), lower($1))::float AS similarity
         FROM {T}
         WHERE lower(title || ' ' || artist) % lower($1)
-           OR lower(title) ILIKE $1 || '%'
-           OR lower(artist) ILIKE $1 || '%'
+           OR lower(title) LIKE lower($1) || '%'
+           OR lower(artist) LIKE lower($1) || '%'
         ORDER BY
-            CASE WHEN lower(title) ILIKE $1 || '%' THEN 0 ELSE 1 END,
-            similarity(lower(title || ' ' || artist), lower($1)) DESC
+            CASE WHEN lower(title) LIKE lower($1) || '%' THEN 0 ELSE 1 END,
+            similarity(lower(title || ' ' || artist), lower($1)) DESC,
+            playlist_count DESC NULLS LAST,
+            id
         LIMIT $2
         """,
         query_text,
-        match_count
+        min(match_count * ENTITY_OVERFETCH, 200),
     )
-    logger.info(f"[{rid}] search_tracks_by_title total={elapsed_ms(t0):.1f}ms rows={len(rows)}")
-    return [dict(row) for row in rows]
+    deduped = _dedupe_same_track([dict(row) for row in rows])[:match_count]
+    logger.info(f"[{rid}] search_tracks_by_title total={elapsed_ms(t0):.1f}ms rows={len(rows)} deduped={len(deduped)}")
+    return deduped
+
+
+ENTITY_OVERFETCH = 4  # 동일 곡 중복 제거 후에도 match_count를 채우기 위해 더 가져옴
+
+
+def _dedupe_same_track(rows: list[dict]) -> list[dict]:
+    """곡명 + 가수가 모두 같은 곡(대소문자·공백 무시)은 playlist_count가 가장 높은 1곡만 남김.
+    순서는 그 곡이 처음 등장한 랭킹 위치를 유지."""
+    norm = lambda t: " ".join((t or "").lower().split())
+    best: dict[tuple, dict] = {}
+    order: list[tuple] = []
+    for r in rows:
+        key = (norm(r.get("title")), norm(r.get("artist")))
+        if key not in best:
+            best[key] = r
+            order.append(key)
+        elif (r.get("playlist_count") or 0) > (best[key].get("playlist_count") or 0):
+            best[key] = r
+    return [best[k] for k in order]
 
 logger = logging.getLogger(__name__)
 
