@@ -6,7 +6,7 @@ AI 기반 음악 추천 서비스 백엔드. FastAPI + PostgreSQL(Supabase) + Py
 ## Tech Stack
 - **Framework**: FastAPI (Python)
 - **DB**: Supabase PostgreSQL + asyncpg (직접 연결, PgBouncer transaction mode)
-- **Vector Search**: pgvector + HNSW 인덱스 (`hnsw.ef_search=300` — recommend에서 SET LOCAL로 설정)
+- **Vector Search**: pgvector 0.8 — SimGCL은 HNSW, CLIP은 halfvec IVFFlat (아래 "인덱스" 참고)
 - **ML Models**: CLIP (키워드→트랙 프로젝션), Dual Attention + Global Pooling (찜 기반 추천)
 - **Auth**: Apple Sign In → JWT (python-jose)
 - **Deploy**: NCP Ubuntu, systemd 서비스 (`dynplayer`), `bash deploy.sh`로 배포
@@ -55,9 +55,16 @@ docs/                # 변경 이력, 이슈 기록
 | /user-maps | GET/POST | JWT | 뮤직맵 저장/불러오기 |
 
 ## DB Tables
-- `tracks` — 트랙 메타 (track_key, title, artist, album, cover_image_url, apple_music_id, playlist_count, aliases text[], release_year smallint, genres text[], tags text[])
-- `track_vectors_simgcl` — SimGCL 64d embedding. recommend, music-map, next-track, dynamic-next, interest-profile 전용. HNSW 인덱스 (`vector_cosine_ops`, m=32, ef=200). **기본 ef_search=40 → recommend에서 SET LOCAL hnsw.ef_search=300**
-- `track_vectors_clip` — CLIP 512d projected_embedding. smart-search 무드 검색, interest-profile medoid 프로젝션 전용. HNSW 인덱스 (`vector_cosine_ops`)
+
+**테이블명은 `config.py`에서 관리** — `.env`의 `TABLE_SUFFIX`(현재 운영 `261128`)가 붙음.
+코드에서는 항상 `T`, `TV_SIMGCL`, `TV_CLIP` 상수 사용 (하드코딩 금지).
+현재 운영: `tracks_261128` / `track_vectors_simgcl_261128` / `track_vectors_clip_261128` (약 28만 곡).
+suffix 없는 `tracks` / `track_vectors_*` / `track_embeddings`는 구버전(약 8.2만 곡) — 운영 미사용.
+
+- `tracks_{suffix}` — 트랙 메타 (track_key, title, artist, album, cover_image_url, apple_music_id, isrc, playlist_count, aliases text[], release_year smallint, genres text[], tags text[])
+  - 채움률(261128): apple_music_id/cover/isrc ~99%, release_year 36%, genres 25%, tags 18%, aliases 10%
+- `track_vectors_simgcl_{suffix}` — SimGCL 64d embedding. recommend, music-map, next-track, dynamic-next, interest-profile, favorites 클러스터링 전용
+- `track_vectors_clip_{suffix}` — CLIP 512d projected_embedding. smart-search 무드 검색, playlist-builder, interest-profile medoid 프로젝션 전용
 - `keyword_embeddings` — 검색어 OpenAI 임베딩 캐시 (smart-search 속도 최적화)
 - `users` — Apple OAuth 유저
 - `user_favorites` — 찜 목록
@@ -69,7 +76,27 @@ docs/                # 변경 이력, 이슈 기록
 
 **삭제된 테이블**: `track_vectors_twotower`(미사용), `listening_logs`(미사용), `tmp_cover_url_fix`(임시)
 
-> `track_embeddings`는 현재도 사용 중 — recommend, music-map, dynamic_streaming 모두 이 테이블 사용
+> `track_embeddings`(레거시, 벡터 3종 통합)는 운영 코드에서 더 이상 사용하지 않음
+
+## 인덱스 (운영 261128 기준)
+
+| 테이블 | 인덱스 | 종류 | 쓰는 곳 |
+|---|---|---|---|
+| `tracks_261128` | `idx_tracks_261128_title_trgm` | GIN `gin_trgm_ops` on `lower(title \|\| ' ' \|\| artist)` | 엔티티 검색 유사도 |
+| `tracks_261128` | `idx_tracks_261128_title_btree` | btree `lower(title) text_pattern_ops` | 곡명 prefix 검색 |
+| `tracks_261128` | `idx_tracks_261128_artist_btree` | btree `lower(artist) text_pattern_ops` | 아티스트 prefix 검색 |
+| `track_vectors_simgcl_261128` | `idx_track_vectors_simgcl_261128_hnsw` | HNSW `vector_cosine_ops` (m=16, ef_construction=64) | recommend 등 |
+| `track_vectors_clip_261128` | `idx_track_vectors_clip_261128_ivf` | **IVFFlat** `halfvec_cosine_ops` on `projected_embedding::halfvec(512)` (lists=280) | 무드 검색 등 |
+
+**주의사항**
+- **텍스트 검색**: `text_pattern_ops` btree는 `ILIKE`를 못 탐. `lower(col) LIKE lower($1) || '%'` 형태로 써야 함. `OR` 조건 중 하나라도 인덱스를 못 타면 전체가 풀스캔(28만 행, ~1.4s)이 됨.
+- **HNSW는 `hnsw.ef_search`(기본 40)개까지만 반환** → LIMIT 40 초과가 필요하면 트랜잭션 안에서 `SET LOCAL hnsw.ef_search = N` 필수. 안 하면 LIMIT이 조용히 40에서 잘림.
+- **CLIP은 HNSW가 아니라 IVFFlat** — Supabase Micro(RAM ~1GB)에서 28만×512d HNSW는 그래프가 ~250MB를 넘는 순간 디스크 랜덤 IO로 수 시간 걸림. 컴퓨트 업그레이드 시 HNSW로 되돌릴 수 있음.
+  - 쿼리는 반드시 `ORDER BY projected_embedding::halfvec(512) <=> $1::halfvec(512)` (인덱스 표현식과 동일해야 탐)
+  - `database.fetch_clip_ann()`으로 실행 — 트랜잭션 내 `SET LOCAL ivfflat.probes = CLIP_IVF_PROBES` (기본 10, recall@10 ≈ 0.92 / 20 → ≈ 0.96)
+  - SELECT의 similarity는 float32 원본(`<=> $1::vector`)으로 계산해도 됨
+- **HNSW가 걸린 테이블에 대량 INSERT 금지** (Micro에서 극단적으로 느려짐) → 인덱스 DROP → INSERT → 재생성
+- 인덱스는 `CREATE INDEX CONCURRENTLY`로 만들면 서비스 중단 없음
 
 ## 임베딩 테이블 용도
 
@@ -86,11 +113,17 @@ docs/                # 변경 이력, 이슈 기록
 
 ## /recommend 아키텍처
 
-1. seed 트랙 SimGCL 임베딩 조회 (`track_vectors_simgcl`, `::text` 캐스팅)
-2. `SET LOCAL hnsw.ef_search=300` → ANN 200개 후보 (기본 ef_search=40이라 필수)
+1. seed 트랙 SimGCL 임베딩 조회 (`TV_SIMGCL`, `::text` 캐스팅)
+2. ANN 후보 `max(200, 요청수×2)`개 (최대 400) — 트랜잭션 안에서 `SET LOCAL hnsw.ef_search = 후보 수` (기본 40이라 필수)
 3. `user_interest_clusters` 조회 → 없으면 ANN 유사도 순 그대로 반환
 4. Dual Attention (SIA × CIA) + Global Pooling 혼합 스코어 (DA 80% + Global 20%)
-5. 스코어 내림차순 → `num_recommendations`개 반환 (기본 56)
+5. 스코어 내림차순 → `num_recommendations`개 반환 (프론트 요청 56)
+
+## 검색 / 그룹핑 규칙
+
+- **엔티티 검색** (`smart_search.search_tracks_by_title_raw`): 후보를 요청 수×4(최대 200) 가져온 뒤, **곡명+가수가 같은 곡**(대소문자·공백 무시)은 `playlist_count`가 가장 높은 1곡만 남김. 가수가 다르면 같은 제목이어도 각각 노출. 정렬: prefix 일치 → trigram 유사도 → playlist_count → id
+- **찜 취향 그룹** (`/favorites/clustered`): SimGCL 임베딩 L2 정규화 → Ward → k∈[2,10]을 silhouette(cosine)로 선택 → 4곡 미만 그룹의 곡은 곡 단위로 가장 가까운 그룹에 재배정. (고정 거리 임계값은 임베딩 스케일이 바뀌면 깨져서 사용 안 함)
+- `interest_profile.py` / `query_suggest.py`는 아직 고정 임계값(ALPHA=2.0, 정규화 없음) 방식 — 같은 문제 가능성 있음
 
 ## Deploy
 ```bash
@@ -132,14 +165,15 @@ JWT_SECRET, FRONTEND_URL
 | `<#>` | Negative Inner Product | `vector_ip_ops` |
 | `<->` | L2 distance | `vector_l2_ops` |
 
-현재 모든 HNSW 인덱스는 `vector_cosine_ops` → **반드시 `<=>` 사용**.
+현재 모든 벡터 인덱스는 cosine opclass(`vector_cosine_ops` / `halfvec_cosine_ops`) → **반드시 `<=>` 사용**.
 `<#>`로 바꾸면 인덱스 못 타고 풀스캔 → 5~30초 소요.
 
 similarity 공식: `(1 - (embedding <=> query))::float` (cosine distance는 0~1 범위이므로 /2 불필요)
 
 인덱스 확인:
 ```sql
-SELECT indexname, indexdef FROM pg_indexes WHERE tablename IN ('track_vectors_simgcl', 'track_vectors_clip');
+SELECT tablename, indexname, indexdef FROM pg_indexes
+WHERE tablename IN ('tracks_261128', 'track_vectors_simgcl_261128', 'track_vectors_clip_261128');
 ```
 
 ## 향후 작업
@@ -154,6 +188,7 @@ SELECT indexname, indexdef FROM pg_indexes WHERE tablename IN ('track_vectors_si
 
 ## Notes
 - .pt 파일(clip_best.pt, two_tower_best.pt)은 NCP 서버에만 존재
+- CLIP 모델을 재학습하면 서버 `clip_best.pt` + `caption_embs.npy` 교체, `query_mood_cache` 재구축(`ml_pipeline/pipeline_v2/6_deploy/keywords.py`), `user_query_suggestions` 비우기가 한 세트. `keyword_embeddings`는 OpenAI 3072d 원본이라 모델과 무관 (512d로 덮어쓰면 smart-search 깨짐)
 - 로컬에서는 모델 로드 에러 발생 정상 (서버 전용)
 - PgBouncer 호환: statement_cache_size=0
 
