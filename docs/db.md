@@ -1,15 +1,28 @@
 # DB
 
+## 운영 테이블 (TABLE_SUFFIX)
+
+트랙/벡터 테이블명은 `config.py`가 `.env`의 `TABLE_SUFFIX`를 붙여 만든다. **현재 운영: `261128`** (약 28만 곡).
+코드에서는 `T` / `TV_SIMGCL` / `TV_CLIP` 상수만 사용 (테이블명 하드코딩 금지).
+
+| 운영 테이블 | 설명 |
+|---|---|
+| `tracks_261128` | 트랙 메타 (track_key, title, artist, album, cover_image_url, apple_music_id, isrc, playlist_count, aliases text[], release_year smallint, genres text[], tags text[]) — 279,807행 |
+| `track_vectors_simgcl_261128` | SimGCL embedding 64d. recommend, next/dynamic-next, music-map, interest-profile, favorites 클러스터링 |
+| `track_vectors_clip_261128` | CLIP projected_embedding 512d. smart-search 무드, playlist-builder, interest-profile |
+
+`tracks_261128` 채움률 (2026-12-04): apple_music_id / cover_image_url / isrc ~99%, release_year 35.5%, genres 24.9%, tags 17.9%, aliases 9.9%
+
 ## 테이블 목록
 
 | 테이블 | 설명 |
 |---|---|
-| `tracks` | 트랙 메타 (track_key, title, artist, album, cover_image_url, apple_music_id, playlist_count, aliases text[], release_year smallint, genres text[], tags text[]) |
-| `track_embeddings` | SimGCL 64d + CLIP 512d + Two-Tower 128d 통합 (레거시, 현재는 분리 테이블 사용) |
-| `track_vectors_simgcl` | SimGCL embedding 64d. `/next-track`, `/dynamic-next`, `/find-similar-tracks`, `/music-map` 전용 |
-| `track_vectors_clip` | CLIP projected_embedding 512d |
+| `tracks` | (구버전, 운영 미사용) 트랙 메타 약 8.2만 곡 |
+| `track_embeddings` | (레거시, 운영 미사용) SimGCL 64d + CLIP 512d + Two-Tower 128d 통합 |
+| `track_vectors_simgcl` | (구버전, 운영 미사용) SimGCL embedding 64d |
+| `track_vectors_clip` | (구버전, 운영 미사용) CLIP projected_embedding 512d |
 | `track_vectors_twotower` | Two-Tower itemtower_embedding 128d |
-| `keyword_embeddings` | 자주 쓰이는 무드 키워드 임베딩 캐시 (3072d). `/smart-search` 가속용 |
+| `keyword_embeddings` | 자주 쓰이는 무드 키워드 임베딩 캐시 (OpenAI text-embedding-3-large **3072d 원본**). `/smart-search` 가속용. CLIP 모델과 무관 — 512d로 덮어쓰면 안 됨 |
 | `search_keywords` | 자동완성용 키워드 + 검색수 |
 | `users` | Apple OAuth 유저 |
 | `user_favorites` | 찜 목록 |
@@ -34,34 +47,76 @@
 | `<#>` | Negative Inner Product | `vector_ip_ops` |
 | `<->` | L2 distance | `vector_l2_ops` |
 
-현재 모든 HNSW 인덱스는 `vector_cosine_ops` → **반드시 `<=>` 사용**.
+현재 모든 벡터 인덱스는 cosine opclass(`vector_cosine_ops` / `halfvec_cosine_ops`) → **반드시 `<=>` 사용**.
 `<#>`로 바꾸면 인덱스 못 타고 풀스캔 → 5~30초 소요.
 
 similarity 공식: `(1 - (embedding <=> query))::float`
 
 ---
 
-## HNSW 인덱스
+## 인덱스 (운영 261128)
 
 ```sql
--- track_vectors_simgcl
-CREATE INDEX idx_simgcl_embedding_hnsw
-ON track_vectors_simgcl USING hnsw (embedding vector_cosine_ops)
-WITH (m = 32, ef_construction = 200);
+-- 트랙 텍스트 검색 (2026-12-04 생성 — 261128 테이블 전환 때 누락돼 있었음)
+CREATE INDEX CONCURRENTLY idx_tracks_261128_title_trgm
+  ON tracks_261128 USING gin ((lower(title || ' ' || artist)) gin_trgm_ops);     -- 29MB
+CREATE INDEX CONCURRENTLY idx_tracks_261128_title_btree
+  ON tracks_261128 USING btree (lower(title) text_pattern_ops);                 -- 8.5MB
+CREATE INDEX CONCURRENTLY idx_tracks_261128_artist_btree
+  ON tracks_261128 USING btree (lower(artist) text_pattern_ops);                -- 3.6MB
 
--- track_embeddings (레거시, projected_embedding용)
--- CREATE INDEX idx_clip_projected_hnsw ...
+-- SimGCL
+CREATE INDEX idx_track_vectors_simgcl_261128_hnsw
+  ON track_vectors_simgcl_261128 USING hnsw (embedding vector_cosine_ops)
+  WITH (m = 16, ef_construction = 64);                                          -- 152MB
+
+-- CLIP: HNSW 아님 (아래 "CLIP 인덱스" 참고)
+CREATE INDEX idx_track_vectors_clip_261128_ivf
+  ON track_vectors_clip_261128
+  USING ivfflat ((projected_embedding::halfvec(512)) halfvec_cosine_ops) WITH (lists = 280);  -- 314MB, 빌드 36초
 ```
 
 인덱스 확인:
 ```sql
-SELECT indexname, indexdef FROM pg_indexes
-WHERE tablename IN ('track_vectors_simgcl', 'track_embeddings');
+SELECT tablename, indexname, indexdef FROM pg_indexes
+WHERE tablename IN ('tracks_261128', 'track_vectors_simgcl_261128', 'track_vectors_clip_261128');
 ```
+
+### 인덱스를 타는 쿼리 작성 규칙
+
+- **텍스트 prefix 검색**: `text_pattern_ops` btree는 `ILIKE`를 지원하지 않음 → `lower(title) LIKE lower($1) || '%'`.
+  `OR`로 묶인 조건 중 하나라도 인덱스를 못 타면 전체가 Seq Scan (28만 행 ~1.4s). 수정 후 ~20–300ms.
+- **HNSW 반환 개수 상한**: HNSW는 `hnsw.ef_search`(기본 40)개까지만 반환. LIMIT > 40이면 트랜잭션 안에서
+  `SET LOCAL hnsw.ef_search = N` 필수 — 안 하면 조용히 40개로 잘림.
+- **CLIP 검색**: `ORDER BY projected_embedding::halfvec(512) <=> $1::halfvec(512)` (인덱스 표현식과 정확히 같아야 함),
+  `database.fetch_clip_ann()`으로 실행 (트랜잭션 내 `SET LOCAL ivfflat.probes = CLIP_IVF_PROBES`).
 
 ---
 
-## 테이블 분리 배경
+## CLIP 인덱스: HNSW 대신 IVFFlat (2026-12-03)
+
+**배경**: Supabase 컴퓨트가 Micro (RAM ~948MB, shared_buffers 256MB). 28만 × 512d HNSW 빌드가
+그래프 크기 ~250MB를 넘는 순간(float32 ≈ 10.4만 행, halfvec ≈ 20.6만 행) 디스크 랜덤 IO로 바뀌어
+분당 수백 행 → 수 시간 소요. 무거운 IO가 Disk IO 버스트 예산까지 소진시킴.
+
+- `maintenance_work_mem`을 256MB로 올리면 오히려 swap 발생 → 더 느려짐 (기본 64MB 권장)
+- 꺾이는 지점은 maintenance_work_mem이 아니라 **인덱스 크기 vs 캐시 가능한 메모리**로 결정됨
+- 같은 이유로 **HNSW가 걸린 테이블에 대량 INSERT 금지** (오전에 4시간 걸린 원인) → 인덱스 DROP → INSERT → 재생성
+
+**IVFFlat 측정 (캡션 쿼리 200개, 정확한 검색 대비)**
+
+| probes | recall@10 | recall@80 | p50 |
+|---|---|---|---|
+| 5 | 0.874 | 0.833 | 56ms |
+| **10 (운영)** | **0.921** | **0.899** | 247ms |
+| 20 | 0.964 | 0.947 | 296ms |
+| 40 | 0.988 | 0.978 | 506ms |
+
+`CLIP_IVF_PROBES` 환경변수로 조정. 컴퓨트를 올리면 HNSW로 되돌릴 수 있음 (파이프라인 스크립트는 HNSW 유지 중).
+
+---
+
+## 테이블 분리 배경 (구버전 기록 — 테이블명은 당시 기준)
 
 ### 2026-10-30 DB 크래시
 

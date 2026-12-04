@@ -4,7 +4,7 @@
 
 - **Framework**: FastAPI (Python)
 - **DB**: Supabase PostgreSQL + asyncpg (PgBouncer transaction mode)
-- **Vector Search**: pgvector + HNSW 인덱스 (`vector_cosine_ops`)
+- **Vector Search**: pgvector 0.8 — SimGCL은 HNSW(`vector_cosine_ops`), CLIP은 halfvec IVFFlat (`docs/db.md` 참고)
 - **ML Models**: SimGCL, CLIP ProjectionMLP, Two-Tower (서버 전용 `.pt` 파일)
 - **Auth**: Apple Sign In → JWT (python-jose)
 - **Deploy**: NCP Ubuntu, systemd (`dynplayer`), `bash deploy.sh`
@@ -78,7 +78,7 @@
     → 트랙 임베딩 64d
 ```
 
-- 출력: `track_vectors_simgcl.embedding` (64d)
+- 출력: `track_vectors_simgcl_{suffix}.embedding` (64d)
 - 용도: `/find-similar-tracks`, `/music-map`, `/next-track`, `/dynamic-next`
 
 ---
@@ -94,8 +94,10 @@ SimGCL 플레이리스트 임베딩 (64d) → ProjectionMLP → 512d
 ```
 
 - ProjectionMLP: `input → 2048 (3블록, GELU + LayerNorm + 잔차) → 512d`
-- 출력: `track_embeddings.projected_embedding` (512d)
-- 용도: `/smart-search` 무드 검색
+- 출력: `track_vectors_clip_{suffix}.projected_embedding` (512d)
+- 용도: `/smart-search` 무드 검색, `/playlist-builder`, interest-profile
+- 현재 학습 파이프라인: `ml_pipeline/pipeline_v2/4_clip` → 배포 `pipeline_v2/6_deploy`
+- 재학습 시 서버 `clip_best.pt` + `caption_embs.npy` 교체, `query_mood_cache` 재구축 필요
 
 ---
 

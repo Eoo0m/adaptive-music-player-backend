@@ -45,6 +45,26 @@ score = prefix_bonus                              -- 1.0 (keyword LIKE q%)
 5. 통합 반환
 ```
 
+### 엔티티 검색 (`search_tracks_by_title_raw`)
+
+```sql
+WHERE lower(title || ' ' || artist) % lower($1)       -- GIN trigram
+   OR lower(title)  LIKE lower($1) || '%'             -- btree text_pattern_ops
+   OR lower(artist) LIKE lower($1) || '%'             -- btree text_pattern_ops
+ORDER BY
+   CASE WHEN lower(title) LIKE lower($1) || '%' THEN 0 ELSE 1 END,
+   similarity(lower(title || ' ' || artist), lower($1)) DESC,
+   playlist_count DESC NULLS LAST,
+   id
+LIMIT min(entity_limit × 4, 200)
+```
+
+- **동일 곡 중복 제거**: 곡명 + 가수가 모두 같은 곡(대소문자·공백 무시)은 `playlist_count`가 가장 높은 1곡만 남기고 `entity_limit`개 반환.
+  가수가 다르면 같은 제목이어도 각각 노출. `"Spring Day - Live"`처럼 제목이 다르면 다른 곡으로 취급.
+  - 예: "spring day" 상위 20개 서로 다른 곡 14 → 20 (방탄소년단 Spring Day 4개 → playlist_count 214 하나)
+- **`ILIKE` 쓰지 말 것** — `text_pattern_ops` btree가 `ILIKE`를 못 타서 OR 전체가 Seq Scan이 됨
+- 성능: 엔티티 검색 ~1,400ms → ~20–300ms, smart-search 전체 ~2s → ~0.2–0.8s (2026-12-04, 인덱스 생성 + 쿼리 수정)
+
 ### 키워드 임베딩 캐시 (`keyword_embeddings`)
 
 ```sql
@@ -71,7 +91,8 @@ return np.array(get_openai_embedding_with_retry(query)), False
 
 ### 무드 검색
 
-1. `projected_embedding` ANN: `ORDER BY projected_embedding <=> $query LIMIT candidates`
+1. `projected_embedding` ANN: `ORDER BY projected_embedding::halfvec(512) <=> $query::halfvec(512) LIMIT candidates`
+   — halfvec IVFFlat 인덱스, `fetch_clip_ann()`으로 `ivfflat.probes` 설정 후 실행 (`docs/db.md` "CLIP 인덱스" 참고)
 2. MMR reranking: `lambda=0.7` (유사도 70% + 다양성 30%)
 3. `top_k`개 반환
 
