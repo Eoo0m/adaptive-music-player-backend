@@ -273,6 +273,8 @@ app.add_middleware(
         "https://api.caromusic.kr",
         "http://localhost:3000",
         "http://127.0.0.1:3000",
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
         "null",  # file:// 로컬 HTML 직접 열기
     ],
     allow_credentials=True,
