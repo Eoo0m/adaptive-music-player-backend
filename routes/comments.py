@@ -4,6 +4,7 @@ from pydantic import BaseModel
 from typing import Optional
 
 from database import get_db_pool
+from config import T
 from routes.auth import get_current_user
 
 logger = logging.getLogger(__name__)
@@ -39,12 +40,12 @@ async def get_my_comments(user: dict = Depends(get_current_user)):
     """내 코멘트 목록 (최신순)"""
     pool = await get_db_pool()
     rows = await pool.fetch(
-        """
+        f"""
         SELECT
             c.id, c.track_key, c.text, c.created_at,
             t.title::text, t.artist::text, t.cover_image_url::text, t.apple_music_id::text
         FROM track_comments c
-        JOIN tracks t ON t.track_key = c.track_key
+        JOIN {T} t ON t.track_key = c.track_key
         WHERE c.user_id = $1::uuid
         ORDER BY c.created_at DESC
         """,
