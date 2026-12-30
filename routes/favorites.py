@@ -3,9 +3,8 @@ import logging
 import numpy as np
 from fastapi import APIRouter, HTTPException, Depends, BackgroundTasks
 from pydantic import BaseModel
-from scipy.cluster.hierarchy import linkage, fcluster
-from sklearn.metrics import silhouette_score
 
+from clustering import cluster_favorites
 from database import get_db_pool
 from config import T, TV_SIMGCL
 from routes.auth import get_current_user
@@ -86,53 +85,10 @@ async def add_favorite(
         raise HTTPException(status_code=500, detail="Failed to add favorite")
 
 
-CLUSTER_MIN_SIZE = 4   # 이보다 작은 그룹의 곡은 가장 가까운 그룹으로 개별 재배정
-CLUSTER_MAX_K = 10     # 최대 그룹 수
-
-
-def _cluster_favorites(embs: np.ndarray) -> list[list[int]]:
-    """
-    찜 곡 그룹핑.
-    1) L2 정규화 (코사인 기하) — SimGCL 임베딩은 norm이 1~8로 제각각이라 그대로 쓰면 왜곡됨
-    2) Ward linkage 후 k ∈ [2, CLUSTER_MAX_K]를 silhouette(cosine)로 선택
-       — 고정 거리 임계값은 임베딩 스케일/곡 수에 따라 결과가 크게 달라져서 사용하지 않음
-    3) CLUSTER_MIN_SIZE 미만 그룹의 곡은 곡 단위로 가장 가까운 큰 그룹 centroid에 재배정
-       — 작은 그룹을 통째로 합치면 한 그룹에 잔여 곡이 몰림
-    """
-    n = len(embs)
-    X = embs / np.maximum(np.linalg.norm(embs, axis=1, keepdims=True), 1e-8)
-    if n < 2 * CLUSTER_MIN_SIZE:
-        return [list(range(n))]
-
-    Z = linkage(X, method="ward", metric="euclidean")
-    best = None
-    for k in range(2, min(CLUSTER_MAX_K, n // CLUSTER_MIN_SIZE) + 1):
-        labels = fcluster(Z, k, criterion="maxclust")
-        if len(np.unique(labels)) < 2:
-            continue
-        score = silhouette_score(X, labels, metric="cosine")
-        if best is None or score > best[0]:
-            best = (score, labels)
-    if best is None:
-        return [list(range(n))]
-    labels = best[1].copy()
-
-    while True:
-        ids, counts = np.unique(labels, return_counts=True)
-        small, big = ids[counts < CLUSTER_MIN_SIZE], ids[counts >= CLUSTER_MIN_SIZE]
-        if len(small) == 0 or len(big) == 0:
-            break
-        C = np.stack([X[labels == b].mean(axis=0) for b in big])
-        C /= np.maximum(np.linalg.norm(C, axis=1, keepdims=True), 1e-8)
-        for i in np.where(np.isin(labels, small))[0]:
-            labels[i] = big[int(np.argmax(C @ X[i]))]
-
-    return [list(np.where(labels == l)[0]) for l in np.unique(labels)]
-
-
 @router.get("/clustered")
 async def get_favorites_clustered(user: dict = Depends(get_current_user)):
-    """찜 목록을 Ward 클러스터링으로 그룹핑해서 반환"""
+    """찜 목록을 취향 그룹으로 묶어 반환.
+    clustering.cluster_favorites 사용 — recompute_clusters(추천용 medoid)와 같은 함수·같은 입력이라 그룹이 일치함"""
     pool = await get_db_pool()
     rows = await pool.fetch(
         f"""
@@ -145,7 +101,7 @@ async def get_favorites_clustered(user: dict = Depends(get_current_user)):
         JOIN {T} t ON f.track_key = t.track_key
         LEFT JOIN {TV_SIMGCL} te ON te.track_key = f.track_key
         WHERE f.user_id = $1::uuid
-        ORDER BY f.created_at DESC
+        ORDER BY f.created_at DESC, f.track_key  -- recompute_clusters와 같은 순서 (Ward 결과 일치)
         """,
         user["user_id"]
     )
@@ -178,7 +134,7 @@ async def get_favorites_clustered(user: dict = Depends(get_current_user)):
         for r in valid_rows
     ], dtype=np.float32)
 
-    groups = _cluster_favorites(embs)
+    groups = cluster_favorites(embs)
 
     # 결과 조립 (큰 그룹부터 cluster_id 부여)
     final_clusters = {}
@@ -198,7 +154,11 @@ async def get_favorites_clustered(user: dict = Depends(get_current_user)):
 
 
 @router.delete("/{track_key}")
-async def remove_favorite(track_key: str, user: dict = Depends(get_current_user)):
+async def remove_favorite(
+    track_key: str,
+    background_tasks: BackgroundTasks,
+    user: dict = Depends(get_current_user),
+):
     """찜 해제"""
     pool = await get_db_pool()
     result = await pool.execute(
@@ -213,4 +173,6 @@ async def remove_favorite(track_key: str, user: dict = Depends(get_current_user)
         raise HTTPException(status_code=404, detail="Favorite not found")
 
     logger.info(f"Favorite removed: user={user['user_id']}, track={track_key}")
+    # 클러스터 재계산 (백그라운드) — 추가 때와 동일
+    background_tasks.add_task(recompute_clusters, user["user_id"])
     return {"success": True}

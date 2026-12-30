@@ -1,115 +1,75 @@
 """
-유저 취향 클러스터 계산 및 저장
+유저 취향 클러스터 계산 및 저장 (user_interest_clusters)
 
-알고리즘:
-  1. 유저 최근 저장 50곡의 SimGCL 64d 임베딩 조회
-  2. 저장곡 <= 5개면 스킵
-  3. Global Pooling 벡터 계산 (전체 임베딩 L2-정규화 평균)
-  4. Ward Hierarchical Clustering 수행
-  5. 거리 임계값 ALPHA로 클러스터 수 자동 결정
-  6. 각 클러스터의 Medoid 선택 → user_interest_clusters upsert
+찜 추가/해제 시 백그라운드로 1회 계산 → /recommend, /query-suggest, /smart-search가 저장값 재사용.
+
+알고리즘 (clustering.py — 사이트 /favorites/clustered와 같은 함수·같은 입력):
+  1. 유저 찜 전체의 SimGCL 64d 임베딩 조회
+  2. 찜 <= 5곡이면 저장값 삭제 (recommend는 ANN fallback)
+  3. Global Pooling 벡터 (L2 정규화 평균)
+  4. cluster_favorites: L2 정규화 → Ward → silhouette로 k 선택 → 4곡 미만 그룹 재배정
+  5. 그룹마다 centroid에 가까운 대표곡 최대 3개 → upsert
 """
 
 import json
 import logging
 import numpy as np
-from fastapi import APIRouter, Depends, HTTPException
-from scipy.cluster.hierarchy import linkage, fcluster
+from fastapi import APIRouter, Depends
 
+from clustering import cluster_favorites, pick_medoids, global_pooling
 from database import get_db_pool
-from config import TV_SIMGCL, TV_CLIP
+from config import T, TV_SIMGCL, TV_CLIP
 from routes.auth import get_current_user
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
-MIN_TRACKS_FOR_CLUSTERING = 6   # 5개 이하면 스킵
-MAX_FAVORITES = 50
-ALPHA = 2.0                     # Ward 거리 임계값: 이 거리 이상이면 별도 클러스터
-MAX_KEYS_PER_CLUSTER = 3        # 클러스터당 최대 대표곡 수
-
-
-def _global_pooling(embeddings: np.ndarray) -> list:
-    """
-    전체 임베딩의 L2-정규화 평균 (Global Pooling 벡터).
-    각 벡터를 먼저 L2 정규화한 뒤 평균 → 다시 L2 정규화.
-    """
-    norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
-    norms = np.where(norms == 0, 1e-8, norms)
-    normed = embeddings / norms
-    pooled = normed.mean(axis=0)
-    p_norm = np.linalg.norm(pooled)
-    if p_norm > 0:
-        pooled = pooled / p_norm
-    return pooled.tolist()
+MIN_TRACKS_FOR_CLUSTERING = 6   # 5개 이하면 클러스터 없음
 
 
 def _compute_clusters(embeddings: np.ndarray, track_keys: list[str]):
     """
-    Ward clustering + 거리 임계값 ALPHA로 K 자동 결정 + Medoid + Global Pooling.
+    cluster_favorites + 그룹별 대표곡 + Global Pooling.
     Returns: (k, medoid_vectors, medoid_track_keys, global_vector)
+    — medoid_vectors는 원본(정규화 전) 64d: playlist_proj가 원본 스케일로 학습됨
     """
-    n = len(embeddings)
-    global_vec = _global_pooling(embeddings)
-
-    if n == 1:
-        return 1, embeddings.tolist(), track_keys, global_vec
-
-    Z = linkage(embeddings, method="ward", metric="euclidean")
-    labels = fcluster(Z, ALPHA, criterion="distance")
-    k = len(np.unique(labels))
-
-    medoid_vectors = []
-    medoid_keys = []
-
-    for c in np.unique(labels):
-        indices = np.where(labels == c)[0]
-        cluster_embs = embeddings[indices]
-
-        # centroid 기준 cosine similarity 내림차순 정렬
-        centroid = cluster_embs.mean(axis=0)
-        norm = np.linalg.norm(centroid)
-        if norm > 0:
-            centroid = centroid / norm
-        norms = np.linalg.norm(cluster_embs, axis=1, keepdims=True)
-        norms = np.where(norms == 0, 1e-8, norms)
-        sims = (cluster_embs / norms) @ centroid
-
-        # 클러스터 크기에 따라 대표곡 수 결정 (최대 MAX_KEYS_PER_CLUSTER)
-        n_pick = min(MAX_KEYS_PER_CLUSTER, len(indices))
-        top_idxs = np.argsort(-sims)[:n_pick]
-
-        for idx in top_idxs:
-            medoid_vectors.append(cluster_embs[idx].tolist())
-            medoid_keys.append(track_keys[indices[idx]])
-
-    return k, medoid_vectors, medoid_keys, global_vec
+    groups = cluster_favorites(embeddings)
+    medoid_idx = pick_medoids(embeddings, groups)
+    return (
+        len(groups),
+        [embeddings[i].tolist() for i in medoid_idx],
+        [track_keys[i] for i in medoid_idx],
+        global_pooling(embeddings),
+    )
 
 
 async def recompute_clusters(user_id: str):
     """
-    favorites POST 후 백그라운드로 호출.
+    favorites POST/DELETE 후 백그라운드로 호출.
     clustering 수행 후 user_interest_clusters upsert.
     """
     try:
         pool = await get_db_pool()
 
-        # 최근 저장 50곡 임베딩 조회
+        # 찜 전체 임베딩 조회 — /favorites/clustered와 같은 집합·같은 순서여야 그룹이 일치함
         rows = await pool.fetch(
             f"""
             SELECT f.track_key, te.embedding
             FROM user_favorites f
+            JOIN {T} t ON f.track_key = t.track_key
             JOIN {TV_SIMGCL} te ON f.track_key = te.track_key
             WHERE f.user_id = $1::uuid
-            ORDER BY f.created_at DESC
-            LIMIT $2
+            ORDER BY f.created_at DESC, f.track_key
             """,
-            user_id, MAX_FAVORITES
+            user_id
         )
 
-        if len(rows) <= MIN_TRACKS_FOR_CLUSTERING - 1:
-            logger.info(f"[cluster] user={user_id} tracks={len(rows)} <= {MIN_TRACKS_FOR_CLUSTERING - 1}, skip")
+        if len(rows) < MIN_TRACKS_FOR_CLUSTERING:
+            # 찜 해제로 기준 미만이 되면 예전 취향이 남지 않도록 삭제
+            await pool.execute("DELETE FROM user_interest_clusters WHERE user_id = $1::uuid", user_id)
+            await pool.execute("DELETE FROM user_query_suggestions WHERE user_id = $1", user_id)
+            logger.info(f"[cluster] user={user_id} tracks={len(rows)} < {MIN_TRACKS_FOR_CLUSTERING}, cleared")
             return
 
         track_keys = []

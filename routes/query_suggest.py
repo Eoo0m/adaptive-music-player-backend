@@ -2,12 +2,11 @@
 트랙 목록 → 쿼리 추천 (/query-suggest)
 
 알고리즘:
-  1. track_keys의 SimGCL 64d 임베딩 조회
-  2. Ward Hierarchical Clustering → medoid 선택
-  3. medoid → playlist_proj → CLIP shared space (512d)
-  4. 플리 캡션 임베딩들(caption_embs.npy)과 cosine 유사도
-  5. top-40 풀에서 20개 선택 → user_query_suggestions에 쿼리 텍스트만 저장
-  6. 반환 시 랜덤 3개 뽑아 query_mood_cache에서 트랙 조회
+  1. medoid: user_interest_clusters 저장값 (없으면 track_keys를 clustering.py로 클러스터링)
+  2. medoid → playlist_proj → CLIP shared space (512d)
+  3. 플리 캡션 임베딩들(caption_embs.npy)과 cosine 유사도 → medoid별 softmax 집계(τ=0.05)
+  4. top-40 풀에서 20개 선택 → user_query_suggestions에 쿼리 텍스트만 저장 (찜 추가/해제 시)
+  5. 반환 시 랜덤 3개 뽑아 query_mood_cache에서 트랙 조회
 """
 
 import json
@@ -18,9 +17,9 @@ import torch
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 from typing import List, Optional
-from scipy.cluster.hierarchy import fcluster, linkage
 from scipy.special import logsumexp
 
+from clustering import cluster_favorites, pick_medoids
 from config import TV_SIMGCL
 from database import get_db_pool
 from models import playlist_clip_model, device
@@ -30,7 +29,6 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
-ALPHA = 2.0
 MAX_QUERIES = 3
 CACHE_SIZE = 20
 SUGGEST_TAU = 0.05  # medoid 유사도 softmax 집계 온도: 0에 가까울수록 max, 클수록 mean
@@ -79,28 +77,9 @@ class QuerySuggestRequest(BaseModel):
 
 
 def _compute_medoids(embeddings: np.ndarray) -> np.ndarray:
-    """Ward clustering → 각 클러스터 medoid 반환."""
-    n = len(embeddings)
-    if n == 1:
-        return embeddings
-
-    Z = linkage(embeddings, method="ward", metric="euclidean")
-    labels = fcluster(Z, ALPHA, criterion="distance")
-
-    medoids = []
-    for c in np.unique(labels):
-        idx = np.where(labels == c)[0]
-        cluster_embs = embeddings[idx]
-        centroid = cluster_embs.mean(axis=0)
-        norm = np.linalg.norm(centroid)
-        if norm > 0:
-            centroid = centroid / norm
-        norms = np.linalg.norm(cluster_embs, axis=1, keepdims=True)
-        norms = np.where(norms == 0, 1e-8, norms)
-        sims = (cluster_embs / norms) @ centroid
-        medoids.append(cluster_embs[int(np.argmax(sims))])
-
-    return np.array(medoids, dtype=np.float32)
+    """user_interest_clusters가 없을 때 대체 경로 — 추천용 클러스터와 같은 방식(clustering.py)."""
+    medoid_idx = pick_medoids(embeddings, cluster_favorites(embeddings))
+    return embeddings[medoid_idx].astype(np.float32)
 
 
 def _select_queries(medoid_embs: np.ndarray, size: int) -> list:
