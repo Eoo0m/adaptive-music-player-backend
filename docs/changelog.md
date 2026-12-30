@@ -48,3 +48,26 @@
 - 플레이리스트 비로그인 저장이 게스트 UUID 하나를 공유.
 - `docs/architecture.md`의 ML 모델 섹션 등은 운영과 다른 내용이 남아 있음 → 문서 재구성 때 정리.
 - `caption_pipeline/build_query_mood_cache.py`(미커밋)에 DB 비밀번호 평문 — 커밋 금지. `precache_caption_embeddings.py`(미커밋)는 512d를 `keyword_embeddings`에 넣는 스크립트라 실행 금지.
+
+#### 추천 키워드: 한국어 검색어가 CLIP 투영에서 틀어짐 (예: 가을 → race day)
+- 증상: '가을' 검색 시 추천 키워드에 'race day'가 뜸 (로그인·비로그인 모두 — 취향 무관, 검색어 기준 2위).
+- 원인: 검색어 ↔ caption **텍스트끼리** 비교인데 둘 다 CLIP `caption_proj`(텍스트→곡 매핑용)로 투영한 뒤 비교함. 짧은 한국어 단어가 학습 분포 밖이라 엉뚱한 위치로 감.
+
+  | 비교 | OpenAI 원본 3072d | CLIP 투영 후 |
+  |---|---|---|
+  | 가을 ↔ autumn vibes | 0.529 | 0.411 |
+  | 가을 ↔ race day | **0.178** | **0.345** |
+  | 가을 ↔ autumn chill | 0.508 | 0.291 |
+  | autumn ↔ race day | 0.210 | 0.207 (영어 'autumn' 검색 시 race day 41위, 'fall'은 305위) |
+
+- 해결안
+  - **(추천) 검색어 ↔ caption 비교를 OpenAI 원본 공간으로**: caption 1733개의 원본 3072d 임베딩을 1회 생성해 서버에 둠 (OpenAI 호출 1회, 메모리 ~21MB). 검색어 원본은 이미 있음. 취향 점수(medoid ↔ caption)는 CLIP 공간 유지. 덤으로 언어만 다른 같은 뜻('힙합' ↔ 'hip-hop')도 원본 유사도 기준값으로 제외 가능.
+  - 대안: CLIP으로 후보 고른 뒤 원본 유사도 낮은 것(예: < 0.25) 제외.
+  - 적용 전 16개 검색어로 현재/변경 결과 비교표 확인할 것.
+
+#### caption 정제 규칙: caption은 고유명사를 살릴 것 (태그만 고유명사 제거)
+- 'race day'는 원본 caption **'f1 vibes'**를 `caption_pipeline/refine_captions.py`(LLM 정제)가 바꾼 것. 규칙 "브랜드/고유명사 → 무드·장르·연대·계절·시간"을 따르다 무드도 장르도 아닌 상황 표현이 됨.
+- 그 결과 연결 곡 9개(`query_mood_cache`)가 뒤죽박죽: Free Bird, She's A Rainbow, Lavender Haze (Remix), Now Or Never(Kendrick Lamar), M83, Simple Minds, Trace Adkins, G Flip, BLACKPINK.
+- **방침**: 태그는 고유명사를 없애더라도, **caption은 고유명사를 살려도 됨** ('f1 vibes' → 'F1 soundtrack' 유지, 아티스트명·작품명 caption도 그대로). 사용자가 보는 추천 키워드라 구체적인 이름이 더 알아보기 쉬움.
+  - 다음에 caption을 다시 정제할 때 `refine_captions.py`의 규칙 1(고유명사 변환)을 caption에는 적용하지 말 것. 태그 정제(`ml_pipeline/pipeline_v2/5_tags`)는 기존대로.
+- 같이 할 것: caption마다 연결 곡 9개의 평균 SimGCL 유사도(곡 일관성)를 계산해 하위 caption을 점검하고, 빼거나 이름을 고칠 후보 정하기. 'race day'는 우선 제외 후보. caption 삭제는 `caption_texts.npy`/`caption_embs.npy`에서 지우면 되고 재학습 불필요.
