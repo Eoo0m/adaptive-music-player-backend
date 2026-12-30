@@ -27,6 +27,10 @@
 - **smart-search**: 검색어 점수와 취향 점수를 z-score 표준화 후 0.5:0.5 혼합 (softmax 점수의 분산이 커서 취향 쪽이 순위를 좌우하던 문제 방지).
 - caption 정규화 행렬을 서버 시작 시 1회 계산 (`_caption_norm`).
 
+### smart-search 추천 검색어 취향 비중 축소
+- 전체 caption 0.5:0.5 혼합 → **검색어 상위 20개 안에서 0.8:0.2 재정렬**. 검색어 16개 비교에서 0.5:0.5는 9개 검색어에 '발라드'(취향 1위 caption)가 끼어듦 (공부할 때·힙합·드라이브 등). 재정렬 후 추천 3개는 모두 검색어 기준 8위 이내.
+- 대표곡 수(그룹당 3개)는 유지.
+
 ### 취향 클러스터 통일 — `d0fb049`
 - **`clustering.py`** 신설: `cluster_favorites`, `pick_medoids`, `global_pooling`.
 - `/favorites/clustered`, `recompute_clusters`(→ `user_interest_clusters`), `query_suggest._compute_medoids`가 같은 함수 사용.

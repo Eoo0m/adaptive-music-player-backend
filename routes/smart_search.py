@@ -169,8 +169,16 @@ def _zscore(x: np.ndarray) -> np.ndarray:
     return (x - x.mean()) / (x.std() + 1e-8)
 
 
+SUGGEST_CANDIDATES = 20   # 검색어 기준 상위 N개 caption 안에서만 취향으로 재정렬
+SUGGEST_QUERY_WEIGHT = 0.8  # 재정렬 점수 = 0.8 × z(검색어) + 0.2 × z(취향)
+
+
 async def _query_suggest_for_search(search_proj: np.ndarray, user_id: Optional[str], pool) -> list:
-    """검색어 임베딩 + user medoid 하이브리드 → query_mood_cache에서 top 3 쿼리+트랙 반환"""
+    """검색어 임베딩으로 caption 후보 → (로그인 시) 취향으로 재정렬 → query_mood_cache에서 top 3 쿼리+트랙 반환
+
+    취향은 후보를 고르지 않고 순서만 바꾼다. 예전처럼 전체 caption에서 0.5:0.5로 섞으면
+    '공부할 때', '새벽 감성' 같은 모호한 검색어(검색어 z 최대 3~4)에서 취향 1위 caption(z ~5.6)이
+    검색어와 상관없이 끼어들었음 (예: 공부할 때 → 발라드, 검색어 기준 57위)."""
     try:
         from routes.query_suggest import _caption_norm, _caption_texts, medoid_caption_scores
 
@@ -180,8 +188,9 @@ async def _query_suggest_for_search(search_proj: np.ndarray, user_id: Optional[s
         # caption 유사도: 검색어
         q_norm = search_proj / (np.linalg.norm(search_proj) + 1e-8)
         sims = _caption_norm @ q_norm  # (N,)
+        top_idx = np.argsort(-sims)[:3]
 
-        # user medoid 있으면 취향 점수(softmax 집계)와 0.5 : 0.5 혼합
+        # user medoid 있으면 검색어 상위 후보 안에서만 취향(softmax 집계) 반영해 재정렬
         if user_id:
             row = await pool.fetchrow(
                 "SELECT medoids::text FROM user_interest_clusters WHERE user_id = $1",
@@ -190,10 +199,10 @@ async def _query_suggest_for_search(search_proj: np.ndarray, user_id: Optional[s
             if row and row["medoids"]:
                 medoid_embs = np.array(json_module.loads(row["medoids"]), dtype=np.float32)
                 med_sims = medoid_caption_scores(medoid_embs)
-                # 두 점수의 분포(분산)가 달라서 그대로 섞으면 분산 큰 쪽이 순위를 좌우함 → z-score 후 혼합
-                sims = 0.5 * _zscore(sims) + 0.5 * _zscore(med_sims)
-
-        top_idx = np.argsort(-sims)[:3]
+                # z-score는 전체 caption 기준 (두 점수 분포가 달라 그대로 섞으면 분산 큰 쪽이 좌우함)
+                mixed = SUGGEST_QUERY_WEIGHT * _zscore(sims) + (1 - SUGGEST_QUERY_WEIGHT) * _zscore(med_sims)
+                cand = np.argsort(-sims)[:SUGGEST_CANDIDATES]
+                top_idx = cand[np.argsort(-mixed[cand])[:3]]
         queries = [str(_caption_texts[i]) for i in top_idx]
 
         # query_mood_cache에서 트랙 조회
