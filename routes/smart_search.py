@@ -165,37 +165,33 @@ async def _mood_search(projected_embedding_np: np.ndarray, candidates: int, top_
     return results
 
 
+def _zscore(x: np.ndarray) -> np.ndarray:
+    return (x - x.mean()) / (x.std() + 1e-8)
+
+
 async def _query_suggest_for_search(search_proj: np.ndarray, user_id: Optional[str], pool) -> list:
     """검색어 임베딩 + user medoid 하이브리드 → query_mood_cache에서 top 3 쿼리+트랙 반환"""
     try:
-        from routes.query_suggest import _caption_embs, _caption_texts
+        from routes.query_suggest import _caption_norm, _caption_texts, medoid_caption_scores
 
-        if _caption_embs is None:
+        if _caption_norm is None:
             return []
 
-        # user medoid 조회
-        medoid_proj = None
+        # caption 유사도: 검색어
+        q_norm = search_proj / (np.linalg.norm(search_proj) + 1e-8)
+        sims = _caption_norm @ q_norm  # (N,)
+
+        # user medoid 있으면 취향 점수(softmax 집계)와 0.5 : 0.5 혼합
         if user_id:
             row = await pool.fetchrow(
                 "SELECT medoids::text FROM user_interest_clusters WHERE user_id = $1",
                 user_id,
             )
             if row and row["medoids"]:
-                import json as _json
-                medoid_embs = np.array(_json.loads(row["medoids"]), dtype=np.float32)
-                with torch.no_grad():
-                    t = torch.tensor(medoid_embs).to(device)
-                    medoid_proj = playlist_clip_model.playlist_proj(t).cpu().numpy()  # (k, 512)
-
-        # caption 유사도: 검색어 0.5 + medoid 평균 0.5 (medoid 없으면 검색어만)
-        cap_norm = _caption_embs / (np.linalg.norm(_caption_embs, axis=1, keepdims=True) + 1e-8)
-        q_norm = search_proj / (np.linalg.norm(search_proj) + 1e-8)
-        sims = cap_norm @ q_norm  # (N,)
-
-        if medoid_proj is not None:
-            med_norm = medoid_proj / (np.linalg.norm(medoid_proj, axis=1, keepdims=True) + 1e-8)
-            med_sims = (med_norm @ cap_norm.T).mean(axis=0)
-            sims = 0.5 * sims + 0.5 * med_sims
+                medoid_embs = np.array(json_module.loads(row["medoids"]), dtype=np.float32)
+                med_sims = medoid_caption_scores(medoid_embs)
+                # 두 점수의 분포(분산)가 달라서 그대로 섞으면 분산 큰 쪽이 순위를 좌우함 → z-score 후 혼합
+                sims = 0.5 * _zscore(sims) + 0.5 * _zscore(med_sims)
 
         top_idx = np.argsort(-sims)[:3]
         queries = [str(_caption_texts[i]) for i in top_idx]

@@ -19,6 +19,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 from typing import List, Optional
 from scipy.cluster.hierarchy import fcluster, linkage
+from scipy.special import logsumexp
 
 from config import TV_SIMGCL
 from database import get_db_pool
@@ -32,16 +33,43 @@ router = APIRouter()
 ALPHA = 2.0
 MAX_QUERIES = 3
 CACHE_SIZE = 20
+SUGGEST_TAU = 0.05  # medoid 유사도 softmax 집계 온도: 0에 가까울수록 max, 클수록 mean
 
 # 서버 시작 시 main.py에서 주입
 _caption_embs: Optional[np.ndarray] = None   # (N, 512)
+_caption_norm: Optional[np.ndarray] = None   # (N, 512) L2 정규화본 — 요청마다 재계산하지 않도록 미리 계산
 _caption_texts: Optional[np.ndarray] = None  # (N,)
 
 
 def set_caption_state(embs: np.ndarray, texts: np.ndarray):
-    global _caption_embs, _caption_texts
+    global _caption_embs, _caption_norm, _caption_texts
     _caption_embs = embs
+    _caption_norm = embs / (np.linalg.norm(embs, axis=1, keepdims=True) + 1e-8)
     _caption_texts = texts
+
+
+def project_medoids(medoid_embs: np.ndarray) -> np.ndarray:
+    """SimGCL 64d medoid (k, 64) → playlist_proj → L2 정규화된 CLIP 512d (k, 512)"""
+    with torch.no_grad():
+        t = torch.tensor(medoid_embs, dtype=torch.float32).to(device)
+        proj = playlist_clip_model.playlist_proj(t).cpu().numpy()
+    return proj / (np.linalg.norm(proj, axis=1, keepdims=True) + 1e-8)
+
+
+def aggregate_medoid_sims(S: np.ndarray, tau: float = SUGGEST_TAU) -> np.ndarray:
+    """medoid별 caption 유사도 (k, N) → caption별 점수 (N,)
+
+    평균은 여러 취향의 중간에 있는 무난한 caption을 올려서 취향이 뭉개짐 →
+    softmax 집계(logsumexp)로 '어느 한 취향에라도 잘 맞는' caption을 올림.
+    - log k 를 빼서 항상 mean ≤ 결과 ≤ max (k=1이면 그대로)
+    """
+    k = S.shape[0]
+    return tau * (logsumexp(S / tau, axis=0) - np.log(k))
+
+
+def medoid_caption_scores(medoid_embs: np.ndarray, tau: float = SUGGEST_TAU) -> np.ndarray:
+    """SimGCL medoid들 → caption별 취향 점수 (N,)"""
+    return aggregate_medoid_sims(project_medoids(medoid_embs) @ _caption_norm.T, tau)
 
 
 class QuerySuggestRequest(BaseModel):
@@ -76,14 +104,8 @@ def _compute_medoids(embeddings: np.ndarray) -> np.ndarray:
 
 
 def _select_queries(medoid_embs: np.ndarray, size: int) -> list:
-    """medoid 임베딩 → caption 유사도 → top-40 풀에서 size개 랜덤 선택."""
-    with torch.no_grad():
-        t = torch.tensor(medoid_embs).to(device)
-        medoid_proj = playlist_clip_model.playlist_proj(t).cpu().numpy()
-
-    cap_norm = _caption_embs / (np.linalg.norm(_caption_embs, axis=1, keepdims=True) + 1e-8)
-    med_norm = medoid_proj / (np.linalg.norm(medoid_proj, axis=1, keepdims=True) + 1e-8)
-    sims = (med_norm @ cap_norm.T).mean(axis=0)
+    """medoid 임베딩 → caption 취향 점수(softmax 집계) → top-40 풀에서 size개 랜덤 선택."""
+    sims = medoid_caption_scores(medoid_embs)
 
     pool_size = min(40, len(sims))
     top_pool_idx = np.argsort(-sims)[:pool_size]
