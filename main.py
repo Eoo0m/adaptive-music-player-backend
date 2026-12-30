@@ -132,7 +132,7 @@ async def startup_event():
         # 1. OpenAI API 워밍업 (small 모델 사용)
         logger.info("  ⏳ Warming up OpenAI API...")
         warmup_start = time.time()
-        openai_client.embeddings.create(
+        await openai_client.embeddings.create(
             model="text-embedding-3-small",
             input="warmup"
         )

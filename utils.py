@@ -2,13 +2,14 @@ import os
 import time
 import logging
 import numpy as np
-from openai import OpenAI, APIError, APIConnectionError, RateLimitError, Timeout
+from openai import AsyncOpenAI, APIError, APIConnectionError, RateLimitError, Timeout
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
 
 logger = logging.getLogger(__name__)
 
-# OpenAI 클라이언트
-openai_client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+# OpenAI 클라이언트 (async — 동기 클라이언트는 호출 동안 이벤트 루프 전체를 막음)
+# 재시도는 아래 tenacity가 담당하므로 SDK 자체 재시도(기본 2회)는 끔 — 중첩되면 최대 9회 시도
+openai_client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY"), max_retries=0)
 
 
 # ============== MMR Reranking ==============
@@ -93,7 +94,7 @@ def mmr_rerank(query_emb: np.ndarray, candidate_embs: np.ndarray, candidate_ids:
     retry=retry_if_exception_type((APIError, APIConnectionError, RateLimitError, Timeout)),
     reraise=True
 )
-def get_openai_embedding_with_retry(keyword: str):
+async def get_openai_embedding_with_retry(keyword: str):
     """
     OpenAI 임베딩 생성 (재시도 로직 포함)
 
@@ -107,7 +108,7 @@ def get_openai_embedding_with_retry(keyword: str):
         logger.info(f"Calling OpenAI API for keyword: '{keyword}'")
         start_time = time.time()
 
-        embedding_response = openai_client.embeddings.create(
+        embedding_response = await openai_client.embeddings.create(
             model="text-embedding-3-large",
             input=[keyword],
             timeout=10.0  # 30s → 10s로 줄여서 빠르게 실패하고 재시도

@@ -52,7 +52,7 @@ def get_time_of_day() -> str:
 
 async def fetch_keyword_candidates(keyword: str, limit: int = 100):
     """키워드로 projected_embedding 기준 상위 limit곡 가져오기"""
-    keyword_embedding = get_openai_embedding_with_retry(keyword)
+    keyword_embedding = await get_openai_embedding_with_retry(keyword)
 
     keyword_tensor = torch.tensor(keyword_embedding, dtype=torch.float32).unsqueeze(0).to(device)
     with torch.no_grad():
@@ -415,7 +415,7 @@ async def playlist_builder_next(request: PlaylistBuilderNextRequest, user: dict 
         # 5b. 키워드 projected_embedding (키워드 있을 때만)
         keyword_query_emb = None
         if request.keyword.strip():
-            keyword_embedding = get_openai_embedding_with_retry(request.keyword)
+            keyword_embedding = await get_openai_embedding_with_retry(request.keyword)
             keyword_tensor = torch.tensor(keyword_embedding, dtype=torch.float32).unsqueeze(0).to(device)
             with torch.no_grad():
                 projected_query = playlist_clip_model.caption_proj(keyword_tensor)

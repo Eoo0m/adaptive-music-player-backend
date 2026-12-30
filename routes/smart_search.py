@@ -222,7 +222,7 @@ async def _get_embedding(query: str, pool) -> tuple[np.ndarray, bool]:
     if row and row["embedding"]:
         emb = np.array(json_module.loads(row["embedding"]), dtype=np.float32)
         return emb, True
-    raw_emb = get_openai_embedding_with_retry(query)
+    raw_emb = await get_openai_embedding_with_retry(query)
     return np.array(raw_emb, dtype=np.float32), False
 
 
