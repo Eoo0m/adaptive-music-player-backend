@@ -83,3 +83,25 @@
 - **방침**: 태그는 고유명사를 없애더라도, **caption은 고유명사를 살려도 됨** ('f1 vibes' → 'F1 soundtrack' 유지, 아티스트명·작품명 caption도 그대로). 사용자가 보는 추천 키워드라 구체적인 이름이 더 알아보기 쉬움.
   - 다음에 caption을 다시 정제할 때 `refine_captions.py`의 규칙 1(고유명사 변환)을 caption에는 적용하지 말 것. 태그 정제(`ml_pipeline/pipeline_v2/5_tags`)는 기존대로.
 - 같이 할 것: caption마다 연결 곡 9개의 평균 SimGCL 유사도(곡 일관성)를 계산해 하위 caption을 점검하고, 빼거나 이름을 고칠 후보 정하기. 'race day'는 우선 제외 후보. caption 삭제는 `caption_texts.npy`/`caption_embs.npy`에서 지우면 되고 재학습 불필요.
+
+#### 무드 검색: 태그 하이브리드 서치 (계획)
+- 문제: "가을" 같은 짧은·모호한 검색어는 CLIP 임베딩 검색 하나로는 부족함 (위 투영 왜곡과 같은 원인).
+- 재료는 이미 있음 (DB에는 아직 없음)
+  - 곡별 태그: `ml_pipeline/pipeline_v2/5_tags/aggregate.py`의 lift 기반 태그 → `output/track_tags.parquet` (track_id, category, tag, score, count, n). `6_deploy/upload.py`가 `tags=None`으로 올려서 **DB 미반영**. 현재 `tracks_261128.tags`(17%)는 크롤러 `genres_to_tags`의 아티스트 장르 기반이라 별개이며 백엔드 미사용.
+  - 태그 어휘 733개 / 카테고리 12개 (장르·연대·vibe·mood·에너지·활동·테마·날씨/계절·시간대·장소 등). 예: autumn 2742곡 / fall 1084 / 가을 701, rainy day 2106, 새벽 648, driving 1713, study 6528.
+  - 태그 임베딩 `tag_embs.npy` (622×3072, **OpenAI 원본**) + `tag_emb_texts.json` → 검색어 원본 3072d와 바로 비교 가능 (가을 ↔ autumn 0.68). CLIP 투영 왜곡을 처음부터 피함.
+- 흐름 (무드 검색일 때만, 엔티티 검색엔 미적용)
+  1. **태그 고르기 (분해)**: 검색어 원본 3072d ↔ 태그 임베딩 → 카테고리별 최고 유사 태그(기준값 이상)만. 예: "비 오는 날 새벽 드라이브" → 날씨 rainy day / 시간대 late night / 활동 night drive
+  2. **태그 곡 조회**: 곡 점수 = Σ(태그 score × 태그-검색어 유사도) → 여러 태그를 동시에 가진 곡이 위로
+  3. **합치기**: 지금의 CLIP 무드 후보 100곡과 합집합 (태그 없는 곡도 놓치지 않게)
+  4. **재정렬**: 관련도(태그 점수 + CLIP 유사도, z-score) 상위 후보 안에서만 취향(medoid 유사도)을 작은 비중(~0.2)으로 → MMR
+- 주의
+  - 취향 비중은 작게, **관련도로 후보를 먼저 정한 뒤 그 안에서만** (추천 키워드 0.5:0.5에서 취향이 검색어를 덮었던 교훈)
+  - 태그는 태그 있는 플레이리스트에 들어간 곡만 → 인기곡 편향. 3번의 CLIP 합집합이 필요한 이유. 전체 28만 곡 중 태그 커버리지는 아직 미확인 (parquet 읽으려면 pyarrow)
+  - 태그 정리 필요: 대소문자 중복(Late Night/late night, Party/party), 곡 0개 태그('외출 준비'), 다른 언어('dễ ngủ'). 업로드 시 합치기
+- 진행 순서
+  | 단계 | 내용 | 운영 영향 |
+  |---|---|---|
+  | 1. 오프라인 프로토타입 | parquet + tag_embs를 로컬에서 읽어 16개 검색어로 **지금 무드 결과 vs 하이브리드 곡 목록** 비교. track_id ↔ track_key 매핑 확인 | 없음 |
+  | 2. DB 업로드 | `track_tags_261128`(track_key, category, tag, score) + `(tag)` 인덱스. 태그 중복 합침. 태그 임베딩은 파일로 서버에 둠 (622×3072 ≈ 7.6MB) | 새 테이블만 추가 |
+  | 3. smart-search 연동 | 무드 경로에 1~4 추가, 지연 시간 측정 (태그 조회는 `tag = ANY($1)` 인덱스 조회 1회) | 배포 |
