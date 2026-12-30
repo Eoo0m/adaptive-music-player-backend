@@ -90,51 +90,48 @@ LIMIT top_k  -- 전체 후보의 30%
 
 ---
 
-## `/interest-profile` — 취향 프로파일 재계산
+## 취향 클러스터 (`user_interest_clusters`) — 2026-12-30 통일
 
-**Auth 필요 (JWT)**. 수동 트리거용 (보통 `POST /favorites` 에서 자동 호출).
+찜 클러스터링은 **`clustering.py` 한 가지 방식**을 모든 기능이 공유한다.
 
-### 알고리즘
+| 쓰는 곳 | 언제 계산 |
+|---|---|
+| `/favorites/clustered` (사이트·앱 찜탭 "취향 그룹") | 요청 시 계산 (찜 85곡 기준 수십 ms) |
+| `recompute_clusters` → `user_interest_clusters` 저장 | 찜 추가/해제 시 백그라운드 1회 |
+| `/recommend`, `/query-suggest`, `/smart-search` | 저장된 medoid를 읽기만 함 (요청마다 클러스터링 안 함) |
+| `query_suggest._compute_medoids` | 저장값이 없을 때 대체 경로 |
 
-- 최근 저장 50곡의 SimGCL 64d 임베딩 사용
-- **Ward Hierarchical Clustering** + **거리 임계값 α=2.0** 으로 K 자동 결정
-- 각 클러스터의 **Medoid** (클러스터 내 평균과 cosine similarity 가장 가까운 실제 트랙 벡터) 선택
-- **Global Pooling 벡터** 계산: 전체 임베딩 L2-정규화 평균 → 다시 L2 정규화
-- `user_interest_clusters` 테이블에 upsert
+같은 찜 목록을 같은 순서(`created_at DESC, track_key`)로 넣으므로 Ward 결과가 같다
+→ **화면에 보이는 취향 그룹 = 추천에 쓰는 그룹**.
+
+### 알고리즘 (`clustering.cluster_favorites`)
+1. 찜 **전체**의 SimGCL 64d 임베딩 L2 정규화 (norm이 1~8로 제각각이라 정규화 필수)
+2. 8곡 미만이면 그룹 1개
+3. Ward linkage → k ∈ [2, 10]을 silhouette(cosine)로 선택
+4. 4곡 미만 그룹의 곡은 **곡 단위로** 가장 가까운 큰 그룹 centroid에 재배정
+5. 대표곡(`pick_medoids`): 그룹마다 centroid에 가까운 곡 최대 3개 — 저장은 **원본(정규화 전) 64d** (`playlist_proj`가 원본 스케일로 학습됨)
+6. Global Pooling: L2 정규화 평균 → 다시 정규화
+
+찜 6곡 미만이 되면 `user_interest_clusters`·`user_query_suggestions` 행을 삭제 → `/recommend`는 ANN fallback.
 
 ### DB 테이블: `user_interest_clusters`
 
 | 컬럼 | 타입 | 설명 |
 |---|---|---|
 | `user_id` | UUID PK | 유저 |
-| `k` | INT | 결정된 클러스터 수 |
-| `medoids` | JSONB | `[[64d], ...]` k개 medoid 벡터 |
+| `k` | INT | 그룹 수 |
+| `medoids` | JSONB | `[[64d], ...]` 그룹당 최대 3개 대표곡 벡터 (큰 그룹부터) |
 | `track_keys` | JSONB | medoid에 해당하는 track_key 목록 |
 | `global_embedding` | JSONB | `[64d]` 전체 취향 방향 벡터 (Global Pooling) |
+| `projected_medoids` | JSONB | medoid의 CLIP 512d (`track_vectors_clip`) |
 | `updated_at` | TIMESTAMPTZ | 마지막 갱신 시각 |
 
-`POST /favorites` 완료 후 `BackgroundTasks`로 자동 재계산.
+`POST /interest-profile`(JWT)은 수동 재계산 트리거 (디버그용).
 
-> **알려진 문제**: 고정 임계값 α=2.0 + L2 정규화 없음 방식이라, 새 SimGCL(261128) 임베딩(norm 1~8)에서는
-> 잘게 쪼개질 가능성이 큼. `/favorites/clustered`에서 같은 문제로 한 그룹에 40~60곡이 몰렸었음 (아래 참고).
-> `query_suggest.py`도 같은 방식.
-
----
-
-## `/favorites/clustered` — 찜 취향 그룹 (2026-12-03 변경)
-
-찜 탭 "취향 그룹" 토글.
-
-**기존 문제**: Ward + 고정 거리 1.5 → 새 임베딩에선 90곡이 48조각(1곡짜리 26개)으로 쪼개지고,
-4곡 미만 조각을 통째로 가장 가까운 큰 그룹에 합치면서 잔여 곡이 한 그룹에 몰림 (45곡, 60곡 그룹 발생).
-
-**현재 알고리즘** (`favorites._cluster_favorites`):
-1. SimGCL 임베딩 L2 정규화 (코사인 기하)
-2. Ward linkage → k ∈ [2, 10]을 silhouette(cosine)로 선택
-3. 4곡 미만 그룹의 곡은 **곡 단위로** 가장 가까운 큰 그룹 centroid에 재배정
-4. 큰 그룹부터 cluster_id 부여
-
-결과: 90곡 → 19/18/16/15/7/6/5/4, 77곡 → 16/15/12/8/7/7/7/5
+### 변경 이력
+- **2026-12-03** `/favorites/clustered`: Ward + 고정 거리 1.5 → 90곡이 48조각(1곡짜리 26개)으로 쪼개지고 잔여 곡이 한 그룹에 몰리던 문제 → 정규화 + silhouette 방식으로 변경
+- **2026-12-30** 추천용(`recompute_clusters`)도 같은 함수로 통일. 기존: 최근 50곡, 정규화 없음, 고정 임계값 α=2.0
+  → 예: 찜 85곡 유저가 사이트 9그룹 vs 추천용 23클러스터(1곡짜리 12개, medoid 40개) → 통일 후 9그룹·medoid 27개
 
 ---
 

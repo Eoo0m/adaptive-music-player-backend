@@ -17,17 +17,15 @@
 | Endpoint | Method | Auth | 설명 |
 |---|---|---|---|
 | `/search-autocomplete` | GET | X | 타이핑 중 실시간 키워드 제안 |
-| `/search-songs` | POST | X | 곡명/아티스트 텍스트 매칭 (pg_trgm) |
 | `/smart-search` | POST | X | 의도 분류 → 엔티티 + 무드 결과 동시 반환 |
-| `/find-similar-tracks` | POST | X | 단일 트랙 기반 유사곡 (SimGCL 임베딩) |
+| `/query-suggest` | POST | X | 찜 취향 → 추천 검색어 3개 + 곡 |
 
 ### 추천
 | Endpoint | Method | Auth | 설명 |
 |---|---|---|---|
-| `/recommend` | POST | X | Two-Tower 세션 추천 |
+| `/recommend` | POST | X/JWT | Dual Attention + Global Pooling (비로그인·클러스터 없으면 ANN) |
 | `/next-track` | POST | X | 유사곡 — 현재 곡과 가까운 상위 10% 중 랜덤 4개 |
 | `/dynamic-next` | POST | X | 다른 곡 — 현재 곡과 먼 상위 30% 중 랜덤 4개 |
-| `/home-feed-v2` | GET | JWT | 인기곡 + 유사곡 + 계절 트랙 혼합 피드 |
 | `/top-tracks` | GET | X | playlist_count 기준 인기 트랙 |
 
 ### 취향지도
@@ -41,8 +39,8 @@
 | `/auth/apple/mobile` | POST | X | Apple Sign In → JWT 발급 |
 | `/auth/me` | GET | JWT | 현재 로그인 유저 정보 |
 | `/favorites` | GET/POST/DELETE | JWT | 찜 목록 CRUD |
-| `/recent-plays` | GET | JWT | 최근 재생 트랙 목록 |
-| `/recent-searches` | GET/DELETE | JWT | 최근 검색 키워드 |
+| `/recent-plays` | GET | X/JWT | 최근 재생 트랙 (비로그인은 `X-Session-ID`) — `routes/history.py` |
+| `/recent-searches` | GET/DELETE | X/JWT | 최근 검색 키워드 (GET 비로그인은 빈 배열, DELETE는 JWT) — `routes/history.py` |
 | `/log-action` | POST | X | 행동 로그 저장 |
 
 ### 플레이리스트 빌더

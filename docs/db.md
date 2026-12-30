@@ -27,12 +27,12 @@
 | `users` | Apple OAuth 유저 |
 | `user_favorites` | 찜 목록 |
 | `user_action_logs` | 행동 로그 (search/play/favorite/select/recommend) |
-| `user_interest_clusters` | 찜 기반 Ward 클러스터링 결과 (k, medoids 64d, global_embedding 64d, track_keys) |
+| `user_interest_clusters` | 찜 취향 클러스터 (k, medoids 64d 그룹당 최대 3개, global_embedding 64d, track_keys). `clustering.py` 방식 — `/favorites/clustered`와 같은 그룹. 찜 추가/해제 시 갱신 |
 | `user_maps` | 취향지도 DB 캐시 |
 | `user_playlists` | 플리 빌더로 저장한 플레이리스트 (track_keys text[]) |
 | `track_comments` | 트랙별 유저 코멘트 (user_id, track_key, text, created_at) — 2026-11-23 추가 |
 | `query_mood_cache` | 쿼리 텍스트 → 트랙 목록 사전 계산 캐시 (query TEXT PK, tracks JSONB). 로컬 `build_query_mood_cache.py`로 2042개 쿼리 미리 계산 — 2026-11-26 추가 |
-| `user_query_suggestions` | 유저별 추천 쿼리 20개 텍스트 저장 (user_id TEXT PK, suggestions JSONB). interest-profile 갱신 시 자동 업데이트 — 2026-11-26 추가 |
+| `user_query_suggestions` | 유저별 추천 쿼리 20개 텍스트 저장 (user_id TEXT PK, suggestions JSONB). 찜 추가/해제로 클러스터 갱신 시 자동 업데이트 (medoid별 softmax 집계 τ=0.05) — 2026-11-26 추가 |
 | `listening_logs` | 재생 로그 (미사용) |
 
 ---

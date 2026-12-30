@@ -16,18 +16,22 @@ AI 기반 음악 추천 서비스 백엔드. FastAPI + PostgreSQL(Supabase) + Py
 main.py              # app 생성, CORS, startup/shutdown, 라우터 등록
 database.py          # asyncpg connection pool
 models.py            # CLIP 모델 정의 + 로드 (.pt 파일)
-utils.py             # mmr_rerank, OpenAI 임베딩 헬퍼
+utils.py             # mmr_rerank, OpenAI 임베딩 헬퍼 (AsyncOpenAI — 반드시 await)
+clustering.py        # 찜 취향 클러스터링 (모든 기능 공용 — 아래 "검색 / 그룹핑 규칙")
 routes/
   smart_search.py    # /smart-search (의도 분류 → 엔티티 + 무드 결과)
   autocomplete.py    # /search-autocomplete
   recommend.py       # /recommend (Dual Attention + Global Pooling, 찜 기반)
   auth.py            # /auth/apple/mobile, /auth/me
   favorites.py       # /favorites (GET/POST/DELETE)
-  action_log.py      # /log-action (유저 행동 로그)
+  action_log.py      # /log-action (유저 행동 로그 저장만)
+  history.py         # /recent-searches, /recent-plays (로그 조회)
   music_map.py       # /music-map, /top-tracks (취향 지도)
   dynamic_streaming.py  # /next-track, /dynamic-next — pgvector ANN
   playlist_builder.py   # /playlist-builder
-  interest_profile.py   # /interest-profile (찜 기반 클러스터링)
+  interest_profile.py   # recompute_clusters (찜 추가/해제 시 → user_interest_clusters), /interest-profile
+  query_suggest.py   # /query-suggest (찜 취향 → 추천 검색어)
+  comments.py        # /comments
   user_maps.py       # /user-maps (뮤직맵 저장/불러오기)
 sql/                 # DB 스키마, 인덱스, 테이블 정의
 experiments/         # HNSW recall 실험 등
@@ -45,8 +49,10 @@ docs/                # 변경 이력, 이슈 기록
 | /music-map | POST | JWT | 취향 지도 (MDS + 격자 배치) |
 | /top-tracks | GET | X | 저장수 높은 트랙 |
 | /favorites | GET/POST/DELETE | JWT | 찜 목록 CRUD |
-| /recent-searches | GET/DELETE | JWT | 최근 검색 키워드 |
-| /recent-plays | GET | JWT | 최근 재생 트랙 |
+| /recent-searches | GET/DELETE | X/JWT | 최근 검색 키워드 (GET 비로그인은 빈 배열) |
+| /recent-plays | GET | X/JWT | 최근 재생 트랙 (비로그인은 X-Session-ID) |
+| /query-suggest | POST | X | 찜 취향 → 추천 검색어 3개 + 곡 |
+| /comments | GET/POST/DELETE | JWT | 곡 메모 |
 | /log-action | POST | X | 유저 행동 로그 |
 | /auth/apple/mobile | POST | X | Apple Sign In → JWT 발급 |
 | /auth/me | GET | JWT | 유저 정보 |
@@ -123,7 +129,8 @@ suffix 없는 `tracks` / `track_vectors_*` / `track_embeddings`는 구버전(약
 
 - **엔티티 검색** (`smart_search.search_tracks_by_title_raw`): 후보를 요청 수×4(최대 200) 가져온 뒤, **곡명+가수가 같은 곡**(대소문자·공백 무시)은 `playlist_count`가 가장 높은 1곡만 남김. 가수가 다르면 같은 제목이어도 각각 노출. 정렬: prefix 일치 → trigram 유사도 → playlist_count → id
 - **찜 취향 그룹** (`/favorites/clustered`): SimGCL 임베딩 L2 정규화 → Ward → k∈[2,10]을 silhouette(cosine)로 선택 → 4곡 미만 그룹의 곡은 곡 단위로 가장 가까운 그룹에 재배정. (고정 거리 임계값은 임베딩 스케일이 바뀌면 깨져서 사용 안 함)
-- `interest_profile.py` / `query_suggest.py`는 아직 고정 임계값(ALPHA=2.0, 정규화 없음) 방식 — 같은 문제 가능성 있음
+- **이 방식은 `clustering.py` 하나로 통일** (2026-12-30): `/favorites/clustered`, `recompute_clusters`(추천용 medoid 저장), `query_suggest` 대체 경로가 같은 함수·같은 입력 순서 → 화면 그룹 = 추천용 그룹. 그룹당 대표곡 3개(원본 64d 저장). 찜 6곡 미만이면 저장값 삭제
+- **추천 검색어 취향 점수**: medoid별 caption 유사도를 softmax 집계(τ=0.05, `query_suggest.aggregate_medoid_sims`). smart-search는 검색어 점수와 z-score 후 0.5:0.5
 
 ## Deploy
 ```bash

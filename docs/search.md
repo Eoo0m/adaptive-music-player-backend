@@ -118,7 +118,11 @@ return np.array(get_openai_embedding_with_retry(query)), False
 검색어 임베딩(512d)과 user medoid 임베딩을 하이브리드 스코어로 caption 유사도 계산 → `query_mood_cache`에서 top 3 쿼리+트랙 반환. 별도 API 호출 없이 `smart-search`와 병렬 실행되므로 추가 지연 없음.
 
 - `user_id` 없으면 검색어 임베딩만으로 계산
-- `user_id` 있으면 검색어 50% + medoid 평균 50% 하이브리드
+- `user_id` 있으면 검색어 점수와 취향 점수를 **각각 z-score 표준화 후 0.5 : 0.5** 혼합 (2026-12-30)
+  - 취향 점수 = medoid별 caption 유사도의 **softmax 집계** (`query_suggest.aggregate_medoid_sims`, τ=0.05)
+  - 평균으로 합치면 여러 취향의 중간에 있는 무난한 caption이 올라와 취향이 뭉개짐 → softmax는 '어느 한 취향에라도 잘 맞는' caption을 올림 (항상 mean ≤ 점수 ≤ max)
+  - 표준화: softmax 점수는 분산이 커서 그대로 섞으면 취향 쪽이 순위를 좌우함
+- 검색어 임베딩은 `keyword_embeddings` 캐시 → 없으면 OpenAI (`AsyncOpenAI`, 2026-12-30부터 이벤트 루프를 막지 않음)
 - `query_mood_cache`에 없는 쿼리는 빈 tracks 반환
 
 **요청 파라미터 추가**: `user_id: Optional[str]`
