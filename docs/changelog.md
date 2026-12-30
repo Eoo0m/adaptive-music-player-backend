@@ -60,10 +60,22 @@
   | 가을 ↔ autumn chill | 0.508 | 0.291 |
   | autumn ↔ race day | 0.210 | 0.207 (영어 'autumn' 검색 시 race day 41위, 'fall'은 305위) |
 
-- 해결안
-  - **(추천) 검색어 ↔ caption 비교를 OpenAI 원본 공간으로**: caption 1733개의 원본 3072d 임베딩을 1회 생성해 서버에 둠 (OpenAI 호출 1회, 메모리 ~21MB). 검색어 원본은 이미 있음. 취향 점수(medoid ↔ caption)는 CLIP 공간 유지. 덤으로 언어만 다른 같은 뜻('힙합' ↔ 'hip-hop')도 원본 유사도 기준값으로 제외 가능.
-  - 대안: CLIP으로 후보 고른 뒤 원본 유사도 낮은 것(예: < 0.25) 제외.
-  - 적용 전 16개 검색어로 현재/변경 결과 비교표 확인할 것.
+- 해결안 — **섞는 방식으로 진행 예정: 원본으로 거르고, CLIP으로 순위**
+
+  | 단계 | 공간 | 역할 |
+  |---|---|---|
+  | 1. 후보 거르기 | OpenAI 원본 3072d | 검색어와 뜻이 통하는 caption만 남김 (원본 유사도 기준값 미만 제외, 또는 원본 상위 N개). '가을 ↔ race day'(0.178) 같은 투영 왜곡 제거 |
+  | 2. 같은 뜻 제외 | OpenAI 원본 3072d | 원본 유사도가 아주 높은 caption은 검색어와 같은 키워드로 보고 제외 ('힙합' ↔ 'hip-hop' 등 언어만 다른 중복). 지금의 표기 정규화(`normalize_caption`)와 병행 |
+  | 3. 순위 | CLIP 512d | 남은 후보를 검색어 CLIP 유사도로 정렬 → 상위 20개 안에서 0.8:0.2 취향 재정렬 (현재 로직 그대로) |
+
+  - 왜 섞나: CLIP 공간은 **같은 종류의 곡에 연결되는 caption끼리** 가까워서, 추천 키워드를 눌렀을 때 나오는 곡이 무드 검색 결과(역시 CLIP 공간)와 어울림 — 순위는 CLIP이 맞음. 반면 학습 분포 밖 입력(짧은 한국어)에 약하고 뜻이 정확히 맞는 caption을 오히려 내림('가을 ↔ autumn chill' 0.508 → 0.291) — 거르기는 원본이 맞음.
+  - 메모리·속도는 판단 근거가 아님: caption 원본 1733×3072 ≈ 21MB (서버 여유 ~280MB), 계산은 둘 다 1ms 미만.
+  - caption CLIP 512d(`caption_embs.npy`)는 그대로 필요: 취향 점수(medoid ↔ caption)와 `query_mood_cache`(caption ↔ 곡)는 CLIP 공간이 필수. 원본은 **추가로** 둠.
+  - 구현 메모
+    - caption 원본 임베딩 생성: `caption_pipeline/build_caption_embs_local.py`가 이미 OpenAI 원본(raw_np)을 만든 뒤 `caption_proj`를 적용함 → 원본도 `caption_embs_raw.npy`로 저장하도록 수정 (OpenAI 호출 1회, 몇 센트). 서버 시작 시 `set_caption_state`에서 같이 로드·정규화.
+    - 검색어 원본 3072d는 smart-search에서 이미 있음 (`_get_embedding` 결과 `emb_np`) → `_query_suggest_for_search`에 넘기기만 하면 됨.
+    - 기준값(1단계 하한, 2단계 상한)은 감으로 정하지 말고 데이터로: 참고값 — 가을 ↔ autumn vibes 0.529, 가을 ↔ autumn 0.679, 가을 ↔ race day 0.178.
+  - **적용 전 16개 검색어로 지금 / 원본만 / 섞은 방식 비교표 확인할 것** (분석 스크립트: 실제 CLIP 모델은 서버 `clip_best.pt`를 로컬로 복사해 사용 — 서버에서 별도 프로세스로 모델을 띄우면 메모리 부족 위험).
 
 #### caption 정제 규칙: caption은 고유명사를 살릴 것 (태그만 고유명사 제거)
 - 'race day'는 원본 caption **'f1 vibes'**를 `caption_pipeline/refine_captions.py`(LLM 정제)가 바꾼 것. 규칙 "브랜드/고유명사 → 무드·장르·연대·계절·시간"을 따르다 무드도 장르도 아닌 상황 표현이 됨.
