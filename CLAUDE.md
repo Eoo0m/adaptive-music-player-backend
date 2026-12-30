@@ -42,7 +42,7 @@ docs/                # 변경 이력, 이슈 기록
 | Endpoint | Method | Auth | Description |
 |---|---|---|---|
 | /search-autocomplete | GET | X | 자동완성 |
-| /smart-search | POST | X | 의도 분류 → 엔티티(trigram) + 무드(CLIP ANN+MMR) 결과 동시 반환 |
+| /smart-search | POST | X | 의도 분류 → 엔티티(띄어쓰기 무시 trigram) + 무드(CLIP ANN+MMR) 결과 동시 반환 |
 | /recommend | POST | X/JWT | Dual Attention + Global Pooling 추천 (비로그인 시 ANN fallback) |
 | /next-track | POST | X | 유사곡 — 현재 곡과 가까운 상위 10% 중 랜덤 4개 (pgvector ANN) |
 | /dynamic-next | POST | X | 다른 곡 — 현재 곡과 먼 상위 30% 중 랜덤 4개 (pgvector ANN) |
@@ -91,6 +91,7 @@ suffix 없는 `tracks` / `track_vectors_*` / `track_embeddings`는 구버전(약
 | `tracks_261128` | `idx_tracks_261128_title_trgm` | GIN `gin_trgm_ops` on `lower(title \|\| ' ' \|\| artist)` | 엔티티 검색 유사도 |
 | `tracks_261128` | `idx_tracks_261128_title_btree` | btree `lower(title) text_pattern_ops` | 곡명 prefix 검색 |
 | `tracks_261128` | `idx_tracks_261128_artist_btree` | btree `lower(artist) text_pattern_ops` | 아티스트 prefix 검색 |
+| `tracks_261128` | `idx_tracks_261128_nospace_trgm` | GIN `gin_trgm_ops` on `replace(lower(title \|\| artist), ' ', '')` | 엔티티 검색 띄어쓰기 무시 (`%>`) |
 | `track_vectors_simgcl_261128` | `idx_track_vectors_simgcl_261128_hnsw` | HNSW `vector_cosine_ops` (m=16, ef_construction=64) | recommend 등 |
 | `track_vectors_clip_261128` | `idx_track_vectors_clip_261128_ivf` | **IVFFlat** `halfvec_cosine_ops` on `projected_embedding::halfvec(512)` (lists=280) | 무드 검색 등 |
 
@@ -127,7 +128,7 @@ suffix 없는 `tracks` / `track_vectors_*` / `track_embeddings`는 구버전(약
 
 ## 검색 / 그룹핑 규칙
 
-- **엔티티 검색** (`smart_search.search_tracks_by_title_raw`): 후보를 요청 수×4(최대 200) 가져온 뒤, **곡명+가수가 같은 곡**(대소문자·공백 무시)은 `playlist_count`가 가장 높은 1곡만 남김. 가수가 다르면 같은 제목이어도 각각 노출. 정렬: prefix 일치 → trigram 유사도 → playlist_count → id
+- **엔티티 검색** (`smart_search.search_tracks_by_title_raw`): **띄어쓰기 무시** — 공백 뺀 곡명+가수 `%>` 공백 뺀 검색어 + 곡명/가수 prefix로 후보 요청 수×4(최대 200). 결과에 exact(곡명에 검색어 포함·가수가 검색어로 시작)가 없을 때만 기존 trigram(`%`)으로 오타 보완. **곡명+가수가 같은 곡**(대소문자·띄어쓰기 무시)은 `playlist_count`가 가장 높은 1곡만. 가수가 다르면 같은 제목이어도 각각 노출. 정렬: exact 먼저 → playlist_count(저장수) → id
 - **찜 취향 그룹** (`/favorites/clustered`): SimGCL 임베딩 L2 정규화 → Ward → k∈[2,10]을 silhouette(cosine)로 선택 → 4곡 미만 그룹의 곡은 곡 단위로 가장 가까운 그룹에 재배정. (고정 거리 임계값은 임베딩 스케일이 바뀌면 깨져서 사용 안 함)
 - **이 방식은 `clustering.py` 하나로 통일** (2026-12-30): `/favorites/clustered`, `recompute_clusters`(추천용 medoid 저장), `query_suggest` 대체 경로가 같은 함수·같은 입력 순서 → 화면 그룹 = 추천용 그룹. 그룹당 대표곡 3개(원본 64d 저장). 찜 6곡 미만이면 저장값 삭제
 - **추천 검색어 취향 점수**: medoid별 caption 유사도를 softmax 집계(τ=0.05, `query_suggest.aggregate_medoid_sims`). smart-search는 검색어 점수와 z-score 후 0.5:0.5

@@ -41,6 +41,16 @@
 - 찜 **해제** 시에도 재계산. 찜 6곡 미만이 되면 `user_interest_clusters`·`user_query_suggestions` 행 삭제.
 - DB 스키마 변경 없음. 배포 후 클러스터 보유 유저 3명 재계산 (k 23→9, 21→8, 2→2), 추천 검색어 캐시 초기화.
 
+### 엔티티 검색 띄어쓰기 무시 + 저장수 정렬
+- 문제: "내게 오는 길"은 나오는데 "내게오는길"은 결과 0개 (기존 trigram이 공백 기준 단어별로 쪼개서 붙여 쓴 검색어와 겹치는 조각이 없음)
+- 인덱스 1개 추가: `idx_tracks_261128_nospace_trgm` = 공백 뺀 `title || artist`에 GIN trigram (33MB, CONCURRENTLY 20초). 테이블 변경 없음
+- 1차: 공백 뺀 문자열끼리 `%>`(word_similarity) + 곡명/가수 prefix. 2차: exact 결과가 없을 때만 기존 trigram(오타용)
+- 정렬: 중복 제거(띄어쓰기 무시) → exact(곡명 포함·가수 일치) 먼저 → 저장수(playlist_count) 순
+- 속도: 영어 검색 300–560ms → 20–160ms (기존 trigram이 "of"/"you" 같은 흔한 조각으로 2만 행 재검사하던 것을 1차에서 뺌). 오타 검색은 ~280ms
+- 아이유·성시경 같은 가수 검색: 본인 곡이 feat 곡보다 위 (가수 일치도 exact)
+- 서버 시작 워밍업이 `ILIKE`(인덱스 못 탐, 풀스캔)를 쓰던 것을 실제 검색 함수 호출로 교체
+- 남은 한계: 가수 한글/영문 표기 차이("뉴진스" ↔ NewJeans, "bts" ↔ 방탄소년단) → `aliases` 활용 필요
+
 ### 남은 이슈
 - `/dynamic-next`: 후보 없이 호출 시 `ORDER BY <=> DESC`가 HNSW를 못 타서 풀스캔, 결과도 거의 고정.
 - `/smart-search`, `/query-suggest`가 `user_id`를 요청 본문으로 받음 (JWT 미검증). 웹은 `user_id`를 안 보내 개인화 안 됨.

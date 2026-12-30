@@ -161,23 +161,10 @@ async def startup_event():
         # 3. 제목 검색 워밍업 (raw SQL)
         logger.info("  ⏳ Warming up title search (prefix + pg_trgm)...")
         title_warmup_start = time.time()
-        warmup_queries = ["love", "sum", "night", "xyz123notfound"]
+        warmup_queries = ["love", "sum", "night", "내게오는길", "xyz123notfound"]
+        from routes.smart_search import search_tracks_by_title_raw as _title_search
         for query in warmup_queries:
-            await pool.fetch(
-                f"""
-                SELECT id, track_key, title, artist, album, playlist_count, cover_image_url,
-                       similarity(lower(title || ' ' || artist), lower($1))::float AS similarity
-                FROM {T}
-                WHERE lower(title || ' ' || artist) % lower($1)
-                   OR lower(title) ILIKE $1 || '%'
-                   OR lower(artist) ILIKE $1 || '%'
-                ORDER BY
-                    CASE WHEN lower(title) ILIKE $1 || '%' THEN 0 ELSE 1 END,
-                    similarity(lower(title || ' ' || artist), lower($1)) DESC
-                LIMIT 10
-                """,
-                query
-            )
+            await _title_search(query, match_count=10)
         logger.info(f"  ✅ Title search warmed up ({time.time() - title_warmup_start:.2f}s, {len(warmup_queries)} queries)")
 
         # 4. 스마트 검색 파이프라인 워밍업

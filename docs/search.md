@@ -45,21 +45,29 @@ score = prefix_bonus                              -- 1.0 (keyword LIKE q%)
 5. 통합 반환
 ```
 
-### 엔티티 검색 (`search_tracks_by_title_raw`)
+### 엔티티 검색 (`search_tracks_by_title_raw`) — 띄어쓰기 무시 (2026-12-30)
+
+검색어·곡명 모두 **공백을 뺀 문자열**로 비교 (Elasticsearch의 "공백 제거 필드 + ngram"을 pg_trgm으로 구현). `q_ns` = 검색어 소문자 + 공백 제거.
 
 ```sql
-WHERE lower(title || ' ' || artist) % lower($1)       -- GIN trigram
-   OR lower(title)  LIKE lower($1) || '%'             -- btree text_pattern_ops
-   OR lower(artist) LIKE lower($1) || '%'             -- btree text_pattern_ops
-ORDER BY
-   CASE WHEN lower(title) LIKE lower($1) || '%' THEN 0 ELSE 1 END,
-   similarity(lower(title || ' ' || artist), lower($1)) DESC,
-   playlist_count DESC NULLS LAST,
-   id
+-- 1차 (빠름, 항상)
+WHERE replace(lower(title || artist), ' ', '') %> q_ns   -- GIN trigram (idx_tracks_261128_nospace_trgm), word_similarity ≥ 0.6
+   OR lower(title)  LIKE lower($1) || '%'                 -- btree text_pattern_ops
+   OR lower(artist) LIKE lower($1) || '%'                 -- btree text_pattern_ops
+-- 2차 (오타용): 1차 결과에 exact가 하나도 없을 때만
+WHERE lower(title || ' ' || artist) % lower($1)          -- 기존 GIN trigram (idx_tracks_261128_title_trgm)
+
+exact = 곡명(공백 제거)에 q_ns 포함 OR 가수(공백 제거)가 q_ns로 시작
+ORDER BY exact DESC, playlist_count DESC NULLS LAST, id
 LIMIT min(entity_limit × 4, 200)
 ```
 
-- **동일 곡 중복 제거**: 곡명 + 가수가 모두 같은 곡(대소문자·공백 무시)은 `playlist_count`가 가장 높은 1곡만 남기고 `entity_limit`개 반환.
+- **"내게오는길" ↔ "내게 오는 길"**: 기존 trigram은 공백 기준 단어별로 쪼개서("내게/오는/길") 붙여 쓴 검색어("내게오/게오는/오는길")와 겹치는 조각이 없었음. 공백을 빼고 쪼개면 양쪽이 같은 조각 → 유사도 1.0
+- 단어 순서가 바뀐 검색("ed sheeran shape of you")도 1차에서 잡힘
+- **기존 trigram(%)을 1차에서 뺀 이유**: "of", "you" 같은 흔한 조각 때문에 2만 행 재검사 → 영어 검색 ~300ms. 1차만이면 20–160ms. 대신 오타("shap of you")는 exact가 없을 때 2차로 처리 (~280ms)
+- **정렬**: 중복 제거 후 exact(곡명 포함·가수 일치) 먼저 → 그 안에서 **저장수(playlist_count)** 순. 저장수만으로 정렬하면 유사도로만 걸린 인기곡이 정확히 일치하는 곡 위로 올라옴
+- 남은 한계: 가수 한글/영문 표기가 다르면 못 찾음 ("뉴진스" ↔ NewJeans, "bts" ↔ 방탄소년단, "iu" ↔ 아이유) → `aliases` 컬럼(채움률 10%) 활용 필요
+- **동일 곡 중복 제거**: 곡명 + 가수가 모두 같은 곡(대소문자·띄어쓰기 무시)은 `playlist_count`가 가장 높은 1곡만 남기고 `entity_limit`개 반환.
   가수가 다르면 같은 제목이어도 각각 노출. `"Spring Day - Live"`처럼 제목이 다르면 다른 곡으로 취급.
   - 예: "spring day" 상위 20개 서로 다른 곡 14 → 20 (방탄소년단 Spring Day 4개 → playlist_count 214 하나)
 - **`ILIKE` 쓰지 말 것** — `text_pattern_ops` btree가 `ILIKE`를 못 타서 OR 전체가 Seq Scan이 됨

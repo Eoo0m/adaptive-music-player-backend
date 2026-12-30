@@ -64,6 +64,9 @@ CREATE INDEX CONCURRENTLY idx_tracks_261128_title_btree
   ON tracks_261128 USING btree (lower(title) text_pattern_ops);                 -- 8.5MB
 CREATE INDEX CONCURRENTLY idx_tracks_261128_artist_btree
   ON tracks_261128 USING btree (lower(artist) text_pattern_ops);                -- 3.6MB
+-- 엔티티 검색 띄어쓰기 무시 (2026-12-30, sql/entity_search_nospace_index.sql, 생성 20초)
+CREATE INDEX CONCURRENTLY idx_tracks_261128_nospace_trgm
+  ON tracks_261128 USING gin ((replace(lower(title || artist), ' ', '')) gin_trgm_ops);  -- 33MB
 
 -- SimGCL
 CREATE INDEX idx_track_vectors_simgcl_261128_hnsw

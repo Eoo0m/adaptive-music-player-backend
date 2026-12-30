@@ -29,62 +29,73 @@ from utils import get_openai_embedding_with_retry, mmr_rerank
 from telemetry import elapsed_ms, get_request_id, now_ms
 
 
+_ENTITY_SELECT = f"""
+    SELECT id, track_key::text, title::text, artist::text, album::text, release_year,
+           playlist_count, cover_image_url::text, apple_music_id::text,
+           similarity(lower(title || ' ' || artist), lower($1))::float AS similarity,
+           (strpos(replace(lower(title), ' ', ''), $2) > 0
+            OR replace(lower(artist), ' ', '') LIKE $2 || '%') AS exact
+    FROM {T}
+"""
+_ENTITY_ORDER = "ORDER BY exact DESC, playlist_count DESC NULLS LAST, id LIMIT $3"
+
+
 async def search_tracks_by_title_raw(query_text: str, match_count: int = 10):
-    """제목 기반 트랙 검색 (raw SQL)
-    인덱스: idx_tracks_261128_title_trgm(GIN trigram), *_title_btree / *_artist_btree(text_pattern_ops)
-    — btree text_pattern_ops는 ILIKE를 못 타므로 lower(...) LIKE lower($1) || '%' 형태 유지"""
+    """제목·가수 기반 트랙 검색 (raw SQL) — 띄어쓰기 무시
+
+    1차 (빠름): 띄어쓰기 뺀 "곡명+가수" 안에 띄어쓰기 뺀 검색어가 들어있나 (word_similarity %>, 기준 0.6)
+               + 곡명/가수 prefix. "내게오는길" ↔ "내게 오는 길", 단어 순서 바뀐 검색도 매칭.
+    2차 (오타용): 1차에 exact(곡명에 검색어 포함 or 가수가 검색어로 시작)가 하나도 없을 때만
+               기존 띄어쓰기 trigram(%)으로 한 번 더 — 흔한 단어("of", "you")가 들어가면 2만 행 재검사라 느려서 평소엔 안 씀.
+    정렬: 동일 곡 중복 제거 → exact 먼저 → 그 안에서 playlist_count(저장수) 순
+    인덱스: idx_tracks_261128_nospace_trgm (sql/entity_search_nospace_index.sql), *_title_btree, *_artist_btree, *_title_trgm
+    — 인덱스 표현식과 WHERE 표현식이 글자 그대로 같아야 탐. btree text_pattern_ops는 ILIKE 불가 → LIKE 유지."""
     rid = get_request_id()
     t0 = now_ms()
+    q_ns = _nospace(query_text)
+    if not q_ns:
+        return []
     pool = await get_db_pool()
+    limit = min(match_count * ENTITY_OVERFETCH, 200)
     rows = await pool.fetch(
-        f"""
-        SELECT
-            id,
-            track_key::text,
-            title::text,
-            artist::text,
-            album::text,
-            release_year,
-            playlist_count,
-            cover_image_url::text,
-            apple_music_id::text,
-            similarity(lower(title || ' ' || artist), lower($1))::float AS similarity
-        FROM {T}
-        WHERE lower(title || ' ' || artist) % lower($1)
+        _ENTITY_SELECT + """
+        WHERE replace(lower(title || artist), ' ', '') %> $2
            OR lower(title) LIKE lower($1) || '%'
            OR lower(artist) LIKE lower($1) || '%'
-        ORDER BY
-            CASE WHEN lower(title) LIKE lower($1) || '%' THEN 0 ELSE 1 END,
-            similarity(lower(title || ' ' || artist), lower($1)) DESC,
-            playlist_count DESC NULLS LAST,
-            id
-        LIMIT $2
-        """,
-        query_text,
-        min(match_count * ENTITY_OVERFETCH, 200),
+        """ + _ENTITY_ORDER,
+        query_text, q_ns, limit,
     )
-    deduped = _dedupe_same_track([dict(row) for row in rows])[:match_count]
-    logger.info(f"[{rid}] search_tracks_by_title total={elapsed_ms(t0):.1f}ms rows={len(rows)} deduped={len(deduped)}")
+    rows = [dict(r) for r in rows]
+    fallback = not any(r["exact"] for r in rows)
+    if fallback:
+        rows += [dict(r) for r in await pool.fetch(
+            _ENTITY_SELECT + "WHERE lower(title || ' ' || artist) % lower($1)\n" + _ENTITY_ORDER,
+            query_text, q_ns, limit,
+        )]
+    deduped = _dedupe_same_track(rows)
+    deduped.sort(key=lambda r: (not r["exact"], -(r.get("playlist_count") or 0)))
+    deduped = deduped[:match_count]
+    logger.info(f"[{rid}] search_tracks_by_title total={elapsed_ms(t0):.1f}ms rows={len(rows)} "
+                f"deduped={len(deduped)} fallback={fallback}")
     return deduped
 
 
 ENTITY_OVERFETCH = 4  # 동일 곡 중복 제거 후에도 match_count를 채우기 위해 더 가져옴
 
 
+def _nospace(text: str) -> str:
+    """소문자 + 공백 전부 제거 (DB의 replace(lower(col), ' ', '')와 맞춤)"""
+    return "".join((text or "").lower().split())
+
+
 def _dedupe_same_track(rows: list[dict]) -> list[dict]:
-    """곡명 + 가수가 모두 같은 곡(대소문자·공백 무시)은 playlist_count가 가장 높은 1곡만 남김.
-    순서는 그 곡이 처음 등장한 랭킹 위치를 유지."""
-    norm = lambda t: " ".join((t or "").lower().split())
+    """곡명 + 가수가 모두 같은 곡(대소문자·띄어쓰기 무시)은 playlist_count가 가장 높은 1곡만 남김."""
     best: dict[tuple, dict] = {}
-    order: list[tuple] = []
     for r in rows:
-        key = (norm(r.get("title")), norm(r.get("artist")))
-        if key not in best:
+        key = (_nospace(r.get("title")), _nospace(r.get("artist")))
+        if key not in best or (r.get("playlist_count") or 0) > (best[key].get("playlist_count") or 0):
             best[key] = r
-            order.append(key)
-        elif (r.get("playlist_count") or 0) > (best[key].get("playlist_count") or 0):
-            best[key] = r
-    return [best[k] for k in order]
+    return list(best.values())
 
 logger = logging.getLogger(__name__)
 
