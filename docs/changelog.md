@@ -30,6 +30,7 @@
 ### smart-search 추천 검색어 취향 비중 축소
 - 전체 caption 0.5:0.5 혼합 → **검색어 상위 20개 안에서 0.8:0.2 재정렬**. 검색어 16개 비교에서 0.5:0.5는 9개 검색어에 '발라드'(취향 1위 caption)가 끼어듦 (공부할 때·힙합·드라이브 등). 재정렬 후 추천 3개는 모두 검색어 기준 8위 이내.
 - 대표곡 수(그룹당 3개)는 유지.
+- **같은 키워드 제외**: 검색어 자체('발라드' 검색 → '발라드' 추천)와 표기만 다른 중복('hip-hop'/'hip hop', 44그룹)을 추천에서 제외. `/query-suggest` 풀에도 적용 (`query_suggest.pick_unique`).
 
 ### 취향 클러스터 통일 — `d0fb049`
 - **`clustering.py`** 신설: `cluster_favorites`, `pick_medoids`, `global_pooling`.

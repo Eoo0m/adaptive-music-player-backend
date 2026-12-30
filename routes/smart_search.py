@@ -173,14 +173,14 @@ SUGGEST_CANDIDATES = 20   # 검색어 기준 상위 N개 caption 안에서만 �
 SUGGEST_QUERY_WEIGHT = 0.8  # 재정렬 점수 = 0.8 × z(검색어) + 0.2 × z(취향)
 
 
-async def _query_suggest_for_search(search_proj: np.ndarray, user_id: Optional[str], pool) -> list:
+async def _query_suggest_for_search(search_proj: np.ndarray, user_id: Optional[str], pool, query: str = "") -> list:
     """검색어 임베딩으로 caption 후보 → (로그인 시) 취향으로 재정렬 → query_mood_cache에서 top 3 쿼리+트랙 반환
 
     취향은 후보를 고르지 않고 순서만 바꾼다. 예전처럼 전체 caption에서 0.5:0.5로 섞으면
     '공부할 때', '새벽 감성' 같은 모호한 검색어(검색어 z 최대 3~4)에서 취향 1위 caption(z ~5.6)이
     검색어와 상관없이 끼어들었음 (예: 공부할 때 → 발라드, 검색어 기준 57위)."""
     try:
-        from routes.query_suggest import _caption_norm, _caption_texts, medoid_caption_scores
+        from routes.query_suggest import _caption_norm, _caption_texts, medoid_caption_scores, pick_unique
 
         if _caption_norm is None:
             return []
@@ -188,7 +188,7 @@ async def _query_suggest_for_search(search_proj: np.ndarray, user_id: Optional[s
         # caption 유사도: 검색어
         q_norm = search_proj / (np.linalg.norm(search_proj) + 1e-8)
         sims = _caption_norm @ q_norm  # (N,)
-        top_idx = np.argsort(-sims)[:3]
+        order = np.argsort(-sims)
 
         # user medoid 있으면 검색어 상위 후보 안에서만 취향(softmax 집계) 반영해 재정렬
         if user_id:
@@ -201,8 +201,11 @@ async def _query_suggest_for_search(search_proj: np.ndarray, user_id: Optional[s
                 med_sims = medoid_caption_scores(medoid_embs)
                 # z-score는 전체 caption 기준 (두 점수 분포가 달라 그대로 섞으면 분산 큰 쪽이 좌우함)
                 mixed = SUGGEST_QUERY_WEIGHT * _zscore(sims) + (1 - SUGGEST_QUERY_WEIGHT) * _zscore(med_sims)
-                cand = np.argsort(-sims)[:SUGGEST_CANDIDATES]
-                top_idx = cand[np.argsort(-mixed[cand])[:3]]
+                cand = order[:SUGGEST_CANDIDATES]
+                order = cand[np.argsort(-mixed[cand])]
+
+        # 검색어와 같은 키워드, 표기만 다른 같은 키워드('hip-hop'/'hip hop')는 제외하고 3개
+        top_idx = pick_unique(order, 3, exclude=(query,))
         queries = [str(_caption_texts[i]) for i in top_idx]
 
         # query_mood_cache에서 트랙 조회
@@ -270,7 +273,7 @@ async def smart_search(request: SmartSearchRequest):
             if is_mood
             else asyncio.sleep(0)
         )
-        query_suggest_coro = _query_suggest_for_search(projected_np, request.user_id, pool)
+        query_suggest_coro = _query_suggest_for_search(projected_np, request.user_id, pool, query)
 
         entity_rows, mood_result, query_suggestions = await asyncio.gather(
             entity_coro, mood_coro, query_suggest_coro

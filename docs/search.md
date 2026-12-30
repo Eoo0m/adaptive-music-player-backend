@@ -121,6 +121,7 @@ return np.array(get_openai_embedding_with_retry(query)), False
 - `user_id` 있으면 **검색어 기준 상위 20개 caption 안에서만** `0.8 × z(검색어) + 0.2 × z(취향)`으로 재정렬 (2026-12-30)
   - 취향은 후보를 고르지 않고 순서만 바꿈. 처음 적용했던 전체 0.5:0.5는 모호한 검색어(검색어 z 최대 3~4)에서 취향 1위 caption(z ~5.6)이 끼어듦 — 예: 공부할 때 → 발라드(검색어 기준 57위), 16개 검색어 중 9개에 '발라드'
   - z-score는 전체 caption 기준으로 계산
+- **같은 키워드 제외** (2026-12-30): 검색어와 같은 caption, 표기만 다른 같은 caption('hip-hop'/'hip hop', 'Hindi pop'/'hindi pop' — 1733개 중 44그룹)은 건너뜀. 비교는 `query_suggest.normalize_caption`(대소문자·공백·하이픈 등 무시). 언어만 다른 같은 뜻('힙합'↔'hip-hop')은 못 거름. `/query-suggest`의 상위 40개 풀에도 같은 중복 제거 적용
   - 취향 점수 = medoid별 caption 유사도의 **softmax 집계** (`query_suggest.aggregate_medoid_sims`, τ=0.05)
   - 평균으로 합치면 여러 취향의 중간에 있는 무난한 caption이 올라와 취향이 뭉개짐 → softmax는 '어느 한 취향에라도 잘 맞는' caption을 올림 (항상 mean ≤ 점수 ≤ max)
   - 표준화: softmax 점수는 분산이 커서 그대로 섞으면 취향 쪽이 순위를 좌우함

@@ -11,6 +11,7 @@
 
 import json
 import logging
+import re
 import numpy as np
 import torch
 
@@ -44,6 +45,27 @@ def set_caption_state(embs: np.ndarray, texts: np.ndarray):
     _caption_embs = embs
     _caption_norm = embs / (np.linalg.norm(embs, axis=1, keepdims=True) + 1e-8)
     _caption_texts = texts
+
+
+def normalize_caption(text: str) -> str:
+    """키워드 비교용 정규화 — 대소문자·공백·하이픈 등 무시 ('hip-hop' == 'Hip Hop')"""
+    return re.sub(r"[\s\-_.'’&/]+", "", str(text).lower())
+
+
+def pick_unique(order_idx, k: int, exclude: tuple = ()) -> list:
+    """순위대로 caption index를 보며 같은 키워드(정규화 기준)는 건너뛰고 k개 선택.
+    exclude: 제외할 텍스트 (예: 검색어 자체)"""
+    seen = {normalize_caption(t) for t in exclude}
+    picked = []
+    for i in order_idx:
+        key = normalize_caption(_caption_texts[i])
+        if key in seen:
+            continue
+        seen.add(key)
+        picked.append(int(i))
+        if len(picked) == k:
+            break
+    return picked
 
 
 def project_medoids(medoid_embs: np.ndarray) -> np.ndarray:
@@ -86,9 +108,9 @@ def _select_queries(medoid_embs: np.ndarray, size: int) -> list:
     """medoid 임베딩 → caption 취향 점수(softmax 집계) → top-40 풀에서 size개 랜덤 선택."""
     sims = medoid_caption_scores(medoid_embs)
 
-    pool_size = min(40, len(sims))
-    top_pool_idx = np.argsort(-sims)[:pool_size]
-    chosen_idx = np.random.choice(top_pool_idx, size=min(size, pool_size), replace=False)
+    # 상위 40개 풀 (같은 키워드 표기 중복 'hip-hop'/'hip hop'은 하나만)
+    top_pool_idx = pick_unique(np.argsort(-sims), 40)
+    chosen_idx = np.random.choice(top_pool_idx, size=min(size, len(top_pool_idx)), replace=False)
     return [str(_caption_texts[i]) for i in chosen_idx]
 
 
