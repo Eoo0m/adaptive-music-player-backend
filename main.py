@@ -182,8 +182,8 @@ async def startup_event():
         try:
             import os as _os
             import numpy as _np
-            _embs_path = _os.path.join(_os.path.dirname(__file__), "caption_embs.npy")
-            _texts_path = _os.path.join(_os.path.dirname(__file__), "caption_texts.npy")
+            _embs_path = _os.path.join(_os.path.dirname(__file__), "data", "caption_embs.npy")
+            _texts_path = _os.path.join(_os.path.dirname(__file__), "data", "caption_texts.npy")
             _cap_embs = _np.load(_embs_path)
             _cap_texts = _np.load(_texts_path, allow_pickle=True)
             set_caption_state(_cap_embs, _cap_texts)
